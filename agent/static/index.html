@@ -1,0 +1,644 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SWNT 文献结构化抽取 Agent</title>
+<style>
+  :root {
+    --bg: #f5f7fa; --card: #ffffff; --border: #e2e8f0; --text: #1e293b;
+    --muted: #64748b; --primary: #2563eb; --primary-d: #1d4ed8;
+    --ok: #16a34a; --err: #dc2626; --code-bg: #0f172a; --code-text: #e2e8f0;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+         background: var(--bg); color: var(--text); line-height: 1.5; }
+  header { background: linear-gradient(135deg, #1e3a8a, #2563eb); color: #fff;
+           padding: 20px 32px; box-shadow: 0 2px 8px rgba(0,0,0,.1); }
+  header h1 { margin: 0; font-size: 20px; font-weight: 600; }
+  header p { margin: 4px 0 0; opacity: .85; font-size: 13px; }
+  main { max-width: 1100px; margin: 24px auto; padding: 0 16px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+          padding: 20px; margin-bottom: 20px; box-shadow: 0 1px 3px rgba(0,0,0,.04); }
+  .card h2 { margin: 0 0 16px; font-size: 16px; font-weight: 600; }
+  label { display: block; font-size: 13px; font-weight: 600; color: var(--muted); margin-bottom: 6px; }
+  input[type=text], input[type=file], select {
+    width: 100%; padding: 9px 11px; border: 1px solid var(--border); border-radius: 7px;
+    font-size: 14px; background: #fff; color: var(--text); }
+  input[type=text]:focus, select:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 3px rgba(37,99,235,.15); }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; }
+  .row > .col { flex: 1 1 220px; min-width: 0; }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 5px; }
+  button { background: var(--primary); color: #fff; border: none; padding: 10px 20px;
+           border-radius: 7px; font-size: 14px; font-weight: 600; cursor: pointer; transition: background .15s; }
+  button:hover { background: var(--primary-d); }
+  button:disabled { background: #94a3b8; cursor: not-allowed; }
+  button.secondary { background: #fff; color: var(--primary); border: 1px solid var(--primary); }
+  button.secondary:hover { background: #eff6ff; }
+  .btn-row { display: flex; gap: 10px; margin-top: 16px; align-items: center; }
+  #status { font-size: 13px; color: var(--muted); margin-top: 12px; min-height: 20px; }
+  #status.ok { color: var(--ok); } #status.err { color: var(--err); }
+  .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid #cbd5e1;
+             border-top-color: var(--primary); border-radius: 50%; animation: spin .7s linear infinite; vertical-align: -2px; margin-right: 6px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .result-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; flex-wrap: wrap; gap: 8px; }
+  .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin-bottom: 14px; }
+  .tab { padding: 8px 14px; font-size: 13px; cursor: pointer; border-bottom: 2px solid transparent; color: var(--muted); }
+  .tab.active { color: var(--primary); border-bottom-color: var(--primary); font-weight: 600; }
+  .tab-pane { display: none; } .tab-pane.active { display: block; }
+  /* JSON tree */
+  #tree { font-family: "SFMono-Regular", Consolas, "Courier New", monospace; font-size: 13px; line-height: 1.7; }
+  .node .row { cursor: pointer; display: flex; align-items: baseline; flex-wrap: wrap; }
+  .node .children { margin-left: 18px; border-left: 1px dashed #cbd5e1; padding-left: 8px; }
+  .node.collapsed > .children { display: none; }
+  .node.collapsed > .row .toggle::before { content: "\25B6"; }
+  .toggle { color: #94a3b8; margin-right: 4px; font-size: 10px; }
+  .toggle::before { content: "\25BE"; }
+  .k { color: #0f766e; font-weight: 600; }
+  .v.str { color: #b45309; } .v.num { color: #2563eb; } .v.bool { color: #7c3aed; }
+  .v.null { color: #94a3b8; font-style: italic; } .br { color: #475569; } .count { color: #94a3b8; font-size: 11px; }
+  #raw { background: var(--code-bg); color: var(--code-text); padding: 14px; border-radius: 7px;
+         font-family: Consolas, monospace; font-size: 12px; white-space: pre-wrap; word-break: break-word; max-height: 420px; overflow: auto; }
+  .meta { font-size: 12px; color: var(--muted); margin-bottom: 10px; }
+  .upload-zone { border: 2px dashed var(--border); border-radius: 8px; padding: 16px; text-align: center; }
+  .sep { text-align: center; color: var(--muted); font-size: 12px; margin: 14px 0; position: relative; }
+  .sep::before, .sep::after { content: ""; position: absolute; top: 50%; width: 42%; height: 1px; background: var(--border); }
+  .sep::before { left: 0; } .sep::after { right: 0; }
+  details summary { cursor: pointer; font-size: 13px; color: var(--muted); }
+  /* QA dataset */
+  .qa-item { border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; margin-bottom: 10px; background: #f8fafc; }
+  .qa-item:hover { border-color: #93c5fd; }
+  .qa-cat { display: inline-block; background: #dbeafe; color: #1d4ed8; font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 10px; margin-bottom: 6px; }
+  .qa-q { font-size: 14px; font-weight: 600; color: var(--text); margin-bottom: 6px; }
+  .qa-a { font-size: 13px; color: #334155; margin-bottom: 6px; line-height: 1.6; }
+  .qa-ev { font-size: 12px; color: var(--muted); border-left: 3px solid #cbd5e1; padding-left: 8px; font-style: italic; }
+  .qa-id { float: right; font-size: 11px; color: #94a3b8; }
+</style>
+</head>
+<body>
+<header>
+  <h1>SWNT 文献结构化抽取 Agent</h1>
+  <p>读取本地 PDF 文献，按 SWNT_schema.json 提取结构化数据（支持多模态图/表识别）</p>
+</header>
+<main>
+  <div class="card">
+    <h2>1. 选择文献与模型</h2>
+    <div class="row">
+      <div class="col" style="flex:2 1 320px;">
+        <label for="provider">LLM 配置（在 config.yaml 中增改）</label>
+        <select id="provider"></select>
+        <div class="hint" id="providerHint"></div>
+      </div>
+      <div class="col">
+        <label for="maxPages">最大页数（可选，留空=全篇）</label>
+        <input type="text" id="maxPages" placeholder="如 20">
+      </div>
+    </div>
+
+    <div style="margin-top:18px;">
+      <label for="pdfPath">方式 A：输入 PDF 绝对路径（服务端本机路径）</label>
+      <input type="text" id="pdfPath" placeholder='如 D:\PyCharmProject\SWNT agent demo\CNT Growth pdfs(all kind)\science.aaa7048.pdf'>
+      <div class="hint">浏览器无法读取本地绝对路径，这里由后端用你填写的路径在本机文件系统读取（适用于本工具运行在本机时）。</div>
+    </div>
+
+    <div class="sep">或</div>
+
+    <div>
+      <label>方式 B：直接上传 PDF 文件</label>
+      <div class="upload-zone">
+        <input type="file" id="fileInput" accept="application/pdf" style="border:none;">
+      </div>
+    </div>
+
+    <div class="btn-row">
+      <button id="btnPath" onclick="extractByPath()">按路径抽取</button>
+      <button id="btnUpload" class="secondary" onclick="extractByUpload()">按上传文件抽取</button>
+      <label style="display:flex; align-items:center; gap:6px; cursor:pointer; font-size:13px; color:#475569; margin-left:8px;">
+        <input type="checkbox" id="usePipeline" style="width:auto;"> 三阶段流水线（candidate→resolve→review）
+      </label>
+      <span id="status"></span>
+    </div>
+
+    <div class="sep">问答对数据集生成（碳纳米管合成相关）</div>
+    <div class="btn-row">
+      <button id="btnQAPath" onclick="generateQaByPath()">按路径生成问答对</button>
+      <button id="btnQAUpload" class="secondary" onclick="generateQaByUpload()">按上传文件生成问答对</button>
+      <span style="font-size:12px; color:#64748b; margin-left:8px;">独立生成 QA 数据集，不跑三阶段流水线</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>2. 批量遍历文件夹（三阶段流水线，每篇一个文件夹）</h2>
+    <div class="row">
+      <div class="col" style="flex:2 1 360px;">
+        <label for="folderPath">待处理文件夹绝对路径</label>
+        <input type="text" id="folderPath" placeholder="如 D:\PyCharmProject\SWNT agent demo\CNT Growth pdfs(all kind)">
+        <div class="hint">遍历该文件夹内所有 .pdf，逐个跑 candidate→resolve→review 三阶段流水线；每篇 PDF 生成一个同名文件夹（含各阶段 json/raw 及 _extract.json），并按 SWNT morphology 自动归类为四类——结果 JSON 与原 PDF 复制到 _by_morphology/<类别>/（SWNT powder / random network / horizontally aligned SWNT / Vertically aligned SWNT）。</div>
+      </div>
+      <div class="col" style="flex:2 1 300px;">
+        <label for="outputDir">JSON 保存目录（可选，留空=存入上面的文件夹）</label>
+        <input type="text" id="outputDir" placeholder="如 D:\PyCharmProject\SWNT agent demo\results">
+        <div class="hint">文件名由 PDF 绝对路径展平生成，保证唯一且可溯源。</div>
+      </div>
+    </div>
+    <div class="row" style="margin-top:12px; align-items:center;">
+      <div class="col" style="flex:0 0 auto;">
+        <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+          <input type="checkbox" id="recursive" style="width:auto;"> 递归子文件夹
+        </label>
+      </div>
+      <div class="col" style="flex:0 0 auto;">
+        <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+          <input type="checkbox" id="genQA" style="width:auto;" checked> 同时生成 QA 数据集
+        </label>
+      </div>
+      <div class="col">
+        <div class="hint">LLM 与最大页数沿用上方"1."中的设置。勾选"同时生成 QA"后，每篇文献额外产出 &lt;title&gt;_qa.json 问答对数据集。</div>
+      </div>
+    </div>
+    <div class="btn-row">
+      <button id="btnBatch" onclick="runBatch()">开始批量抽取</button>
+      <button id="btnBatchStop" class="secondary" onclick="stopBatch()" disabled>中断</button>
+      <span id="batchStatus"></span>
+    </div>
+    <div id="batchProgress" style="margin-top:14px; display:none;">
+      <div style="display:flex; justify-content:space-between; font-size:13px; margin-bottom:6px;">
+        <span id="batchCounter">0 / 0</span>
+        <span id="batchSummary"></span>
+      </div>
+      <div style="height:8px; background:#e2e8f0; border-radius:4px; overflow:hidden;">
+        <div id="batchBar" style="height:100%; width:0; background:#2563eb; transition:width .3s;"></div>
+      </div>
+      <div id="batchList" style="margin-top:10px; max-height:320px; overflow:auto; font-size:12px;"></div>
+    </div>
+  </div>
+
+  <div class="card" id="resultCard" style="display:none;">
+    <div class="result-head">
+      <h2 style="margin:0;">3. 结构化结果（单文件）</h2>
+      <div>
+        <button class="secondary" onclick="copyJSON()">复制 JSON</button>
+        <button class="secondary" onclick="downloadJSON()">下载 JSON</button>
+      </div>
+    </div>
+    <div class="meta" id="meta"></div>
+    <div class="tabs">
+      <div class="tab active" onclick="switchTab('tree', this)">JSON 树视图</div>
+      <div class="tab" onclick="switchTab('raw', this)">原始 LLM 输出</div>
+    </div>
+    <div class="tab-pane active" id="pane-tree"><div id="tree"></div></div>
+    <div class="tab-pane" id="pane-raw"><pre id="raw"></pre></div>
+  </div>
+
+  <div class="card" id="qaCard" style="display:none;">
+    <div class="result-head">
+      <h2 style="margin:0;">问答对数据集（碳纳米管合成相关）</h2>
+      <div>
+        <button class="secondary" onclick="copyQA()">复制 QA JSON</button>
+        <button class="secondary" onclick="downloadQA()">下载 QA JSON</button>
+      </div>
+    </div>
+    <div class="meta" id="qaMeta"></div>
+    <div id="qaList" style="max-height:560px; overflow:auto;"></div>
+  </div>
+
+  <details>
+    <summary>查看当前生效的 schema（SWNT_schema.json）</summary>
+    <pre id="schemaView" style="background:#0f172a;color:#e2e8f0;padding:14px;border-radius:7px;font-size:12px;overflow:auto;max-height:360px;"></pre>
+  </details>
+</main>
+
+<script>
+let configs = null, currentResult = null, currentName = 'swnt_extract', currentQA = null;
+
+window.addEventListener('DOMContentLoaded', () => {
+  loadConfigs();
+  fetch('/api/schema').then(r => r.json()).then(s => {
+    document.getElementById('schemaView').textContent = JSON.stringify(s, null, 2);
+  });
+});
+
+async function loadConfigs() {
+  try {
+    const r = await fetch('/api/configs');
+    const d = await r.json();
+    configs = d;
+    const sel = document.getElementById('provider');
+    sel.innerHTML = '';
+    (d.providers || []).forEach(p => {
+      const o = document.createElement('option');
+      o.value = p.name;
+      o.textContent = `${p.name} — ${p.modal} (${p.model})`;
+      sel.appendChild(o);
+    });
+    if (d.default_provider) sel.value = d.default_provider;
+    updateHint();
+    sel.onchange = updateHint;
+  } catch (e) {
+    setStatus('无法加载 LLM 配置：' + e.message, 'err');
+  }
+}
+
+function updateHint() {
+  const sel = document.getElementById('provider');
+  const p = (configs && configs.providers || []).find(x => x.name === sel.value);
+  document.getElementById('providerHint').textContent = p
+    ? `模式：${p.modal === 'vision' ? '多模态（发送页面图像，可识别图/表）' : '纯文本（发送抽取文本）'}`
+    : '';
+}
+
+function setStatus(msg, cls) {
+  const s = document.getElementById('status');
+  s.className = cls || '';
+  s.innerHTML = msg;
+}
+
+async function extractByPath() {
+  const path = document.getElementById('pdfPath').value.trim();
+  if (!path) { setStatus('请输入 PDF 绝对路径', 'err'); return; }
+  if (document.getElementById('usePipeline').checked) {
+    await runExtract('/api/extract_pipeline', JSON.stringify(buildBody({ pdf_path: path })), true);
+  } else {
+    await runExtract('/api/extract', JSON.stringify(buildBody({ pdf_path: path })), true);
+  }
+}
+
+async function extractByUpload() {
+  const f = document.getElementById('fileInput').files[0];
+  if (!f) { setStatus('请选择 PDF 文件', 'err'); return; }
+  const fd = new FormData();
+  fd.append('file', f);
+  const body = buildBody({});
+  if (body.provider) fd.append('provider', body.provider);
+  if (body.max_pages != null) fd.append('max_pages', body.max_pages);
+  await runExtract('/api/extract_upload', fd, false, f.name);
+}
+
+/* ---------------- 问答对数据集生成 ---------------- */
+async function generateQaByPath() {
+  const path = document.getElementById('pdfPath').value.trim();
+  if (!path) { setStatus('请输入 PDF 绝对路径', 'err'); return; }
+  const body = buildBody({ pdf_path: path });
+  await runQA('/api/generate_qa', JSON.stringify(body), true);
+}
+
+async function generateQaByUpload() {
+  const f = document.getElementById('fileInput').files[0];
+  if (!f) { setStatus('请选择 PDF 文件', 'err'); return; }
+  const fd = new FormData();
+  fd.append('file', f);
+  const body = buildBody({});
+  if (body.provider) fd.append('provider', body.provider);
+  if (body.max_pages != null) fd.append('max_pages', body.max_pages);
+  await runQA('/api/generate_qa_upload', fd, false, f.name);
+}
+
+async function runQA(url, body, isJson, fileName) {
+  const btnP = document.getElementById('btnQAPath'), btnU = document.getElementById('btnQAUpload');
+  btnP.disabled = btnU.disabled = true;
+  setStatus('<span class="spinner"></span>生成问答对中…可能需要数十秒，请勿离开', '');
+  try {
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: isJson ? { 'Content-Type': 'application/json' } : {},
+      body: body
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || 'QA 生成失败');
+    currentQA = d.qa_pairs;
+    currentName = (fileName || d.pdf_path || 'swnt_qa').replace(/\.pdf$/i, '');
+    showQAResult(d);
+    setStatus(`完成 ✓ 共 ${d.qa_count} 条问答对`, 'ok');
+  } catch (e) {
+    setStatus('错误：' + e.message, 'err');
+  } finally {
+    btnP.disabled = btnU.disabled = false;
+  }
+}
+
+function showQAResult(d) {
+  document.getElementById('qaCard').style.display = '';
+  const qaFile = d.qa_file ? `  |  文件：${d.qa_file}` : '';
+  document.getElementById('qaMeta').textContent =
+    `文件：${d.pdf_path}  |  模型：${d.provider}  |  问答对数：${d.qa_count}${qaFile}`;
+  const list = document.getElementById('qaList');
+  list.innerHTML = '';
+  (d.qa_pairs || []).forEach(qa => {
+    const item = document.createElement('div');
+    item.className = 'qa-item';
+    const cat = document.createElement('span');
+    cat.className = 'qa-cat';
+    cat.textContent = qa.category || 'other';
+    const id = document.createElement('span');
+    id.className = 'qa-id';
+    id.textContent = qa.id || '';
+    const q = document.createElement('div');
+    q.className = 'qa-q';
+    q.textContent = 'Q: ' + (qa.question || '');
+    const a = document.createElement('div');
+    a.className = 'qa-a';
+    a.textContent = 'A: ' + (qa.answer || '');
+    item.appendChild(id);
+    item.appendChild(cat);
+    item.appendChild(q);
+    item.appendChild(a);
+    if (qa.evidence) {
+      const ev = document.createElement('div');
+      ev.className = 'qa-ev';
+      ev.textContent = '证据：' + qa.evidence;
+      item.appendChild(ev);
+    }
+    list.appendChild(item);
+  });
+}
+
+async function copyQA() {
+  if (!currentQA) return;
+  try { await navigator.clipboard.writeText(JSON.stringify(currentQA, null, 2)); setStatus('已复制到剪贴板', 'ok'); }
+  catch (e) { setStatus('复制失败：' + e.message, 'err'); }
+}
+
+function downloadQA() {
+  if (!currentQA) return;
+  const blob = new Blob([JSON.stringify(currentQA, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = currentName + '_qa.json'; a.click();
+  URL.revokeObjectURL(url);
+}
+
+function buildBody(extra) {
+  const provider = document.getElementById('provider').value;
+  const mp = document.getElementById('maxPages').value.trim();
+  const o = Object.assign({}, extra);
+  if (provider) o.provider = provider;
+  if (mp) o.max_pages = parseInt(mp, 10);
+  return o;
+}
+
+async function runExtract(url, body, isJson, fileName) {
+  const btnP = document.getElementById('btnPath'), btnU = document.getElementById('btnUpload');
+  btnP.disabled = btnU.disabled = true;
+  setStatus('<span class="spinner"></span>抽取中…可能需要数十秒到数分钟，请勿离开', '');
+  try {
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: isJson ? { 'Content-Type': 'application/json' } : {},
+      body: body
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || '抽取失败');
+    currentResult = d.result;
+    currentName = (fileName || d.pdf_path || 'swnt_extract').replace(/\.pdf$/i, '');
+    showResult(d);
+    setStatus('完成 ✓', 'ok');
+  } catch (e) {
+    setStatus('错误：' + e.message, 'err');
+  } finally {
+    btnP.disabled = btnU.disabled = false;
+  }
+}
+
+function showResult(d) {
+  document.getElementById('resultCard').style.display = '';
+  const folderInfo = d.folder ? `  |  文件夹：${d.folder}` : '';
+  const catInfo = d.morphology_category ? `  |  形貌分类：${d.morphology_category}` : '';
+  document.getElementById('meta').textContent =
+    `文件：${d.pdf_path}  |  模型：${d.provider}${folderInfo}${catInfo}`;
+  const tree = document.getElementById('tree');
+  tree.innerHTML = '';
+  tree.appendChild(buildTree(d.result, null));
+  document.getElementById('raw').textContent = d.raw || JSON.stringify(d.result, null, 2);
+  switchTab('tree', document.querySelector('.tab'));
+  // 如果流水线返回了 QA 数据集，同时展示
+  if (d.qa_pairs && d.qa_pairs.length) {
+    currentQA = d.qa_pairs;
+    showQAResult({ qa_pairs: d.qa_pairs, qa_count: d.qa_pairs.length,
+                   pdf_path: d.pdf_path, provider: d.provider, qa_file: d.qa_file });
+  } else {
+    document.getElementById('qaCard').style.display = 'none';
+  }
+}
+
+function switchTab(name, el) {
+  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+  document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
+  el.classList.add('active');
+  document.getElementById('pane-' + name).classList.add('active');
+}
+
+function buildTree(value, key) {
+  const div = document.createElement('div');
+  div.className = 'node';
+  const head = document.createElement('div');
+  head.className = 'row';
+
+  if (key !== null) {
+    const k = document.createElement('span'); k.className = 'k'; k.textContent = key;
+    const colon = document.createElement('span'); colon.className = 'br'; colon.textContent = ': ';
+    head.appendChild(k); head.appendChild(colon);
+  }
+
+  if (value === null) {
+    const v = document.createElement('span'); v.className = 'v null'; v.textContent = 'null';
+    head.appendChild(v); div.appendChild(head);
+    return div;
+  }
+  if (typeof value === 'object') {
+    const isArr = Array.isArray(value);
+    const entries = isArr ? value.map((vv, i) => [i, vv]) : Object.entries(value);
+    const toggle = document.createElement('span'); toggle.className = 'toggle'; head.appendChild(toggle);
+    const ob = document.createElement('span'); ob.className = 'br'; ob.textContent = isArr ? '[' : '{'; head.appendChild(ob);
+    const cnt = document.createElement('span'); cnt.className = 'count'; cnt.textContent = ' ' + entries.length; head.appendChild(cnt);
+    div.appendChild(head);
+    const child = document.createElement('div'); child.className = 'children';
+    entries.forEach(([k, vv]) => child.appendChild(buildTree(vv, isArr ? null : k)));
+    const tail = document.createElement('div'); tail.className = 'row';
+    const cb = document.createElement('span'); cb.className = 'br'; cb.textContent = isArr ? ']' : '}'; tail.appendChild(cb);
+    child.appendChild(tail); div.appendChild(child);
+    head.onclick = () => div.classList.toggle('collapsed');
+    return div;
+  }
+  let cls = 'v str', txt = String(value);
+  if (typeof value === 'number') { cls = 'v num'; }
+  else if (typeof value === 'boolean') { cls = 'v bool'; }
+  else { txt = '"' + txt + '"'; }
+  const v = document.createElement('span'); v.className = cls; v.textContent = txt;
+  head.appendChild(v); div.appendChild(head);
+  return div;
+}
+
+/* ---------------- 批量抽取（NDJSON 流式） ---------------- */
+let batchAbort = null;
+
+function setBatchStatus(msg, cls) {
+  const s = document.getElementById('batchStatus');
+  s.className = cls || '';
+  s.innerHTML = msg;
+}
+
+async function runBatch() {
+  const folder = document.getElementById('folderPath').value.trim();
+  if (!folder) { setBatchStatus('请填写文件夹路径', 'err'); return; }
+  const provider = document.getElementById('provider').value;
+  const mp = document.getElementById('maxPages').value.trim();
+  const outputDir = document.getElementById('outputDir').value.trim();
+  const recursive = document.getElementById('recursive').checked;
+  const genQA = document.getElementById('genQA').checked;
+  const body = { folder_path: folder, recursive, generate_qa: genQA };
+  if (provider) body.provider = provider;
+  if (mp) body.max_pages = parseInt(mp, 10);
+  if (outputDir) body.output_dir = outputDir;
+
+  const btn = document.getElementById('btnBatch');
+  const stopBtn = document.getElementById('btnBatchStop');
+  btn.disabled = true; stopBtn.disabled = false;
+  document.getElementById('batchProgress').style.display = '';
+  document.getElementById('batchList').innerHTML = '';
+  document.getElementById('batchBar').style.width = '0%';
+  setBatchStatus('<span class="spinner"></span>准备中…', '');
+
+  batchAbort = new AbortController();
+  try {
+    const resp = await fetch('/api/extract_batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: batchAbort.signal,
+    });
+    if (!resp.ok) {
+      const d = await resp.json().catch(() => ({}));
+      throw new Error(d.detail || '批量任务启动失败');
+    }
+    await readBatchStream(resp.body);
+  } catch (e) {
+    if (e.name === 'AbortError') { setBatchStatus('已中断', 'err'); }
+    else { setBatchStatus('错误：' + e.message, 'err'); }
+  } finally {
+    btn.disabled = false; stopBtn.disabled = true; batchAbort = null;
+  }
+}
+
+function stopBatch() {
+  if (batchAbort) batchAbort.abort();
+}
+
+async function readBatchStream(body) {
+  const reader = body.getReader();
+  const dec = new TextDecoder('utf-8');
+  let buf = '';
+  let total = 0, done = 0, ok = 0, fail = 0;
+  const rows = {};
+
+  while (true) {
+    const { value, done: streamDone } = await reader.read();
+    if (value) {
+      buf += dec.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const rec = JSON.parse(line);
+        if (rec.type === 'start') {
+          total = rec.total;
+          document.getElementById('batchCounter').textContent = `0 / ${total}`;
+          document.getElementById('batchSummary').textContent =
+            `输出目录：${rec.output_dir}（每篇一个文件夹）`;
+          setBatchStatus(`<span class="spinner"></span>处理中… 共 ${total} 个 PDF（三阶段流水线）`, '');
+        } else if (rec.type === 'pdf_start') {
+          rows[rec.index] = addBatchRow(rec);
+        } else if (rec.type === 'stage') {
+          updateBatchStage(rows[rec.index], rec);
+        } else if (rec.type === 'qa_error') {
+          updateBatchQAError(rows[rec.index], rec);
+        } else if (rec.type === 'pdf_done') {
+          done = rec.index;
+          if (rec.status === 'ok') ok++; else fail++;
+          finishBatchRow(rows[rec.index], rec);
+          document.getElementById('batchCounter').textContent = `${done} / ${total}`;
+          document.getElementById('batchBar').style.width = (total ? (done / total * 100) : 0) + '%';
+        } else if (rec.type === 'done') {
+          document.getElementById('batchBar').style.width = '100%';
+          setBatchStatus(`完成 ✓ 成功 ${rec.ok}，失败 ${rec.fail}`, 'ok');
+        }
+      }
+    }
+    if (streamDone) break;
+  }
+}
+
+function addBatchRow(rec) {
+  const list = document.getElementById('batchList');
+  const row = document.createElement('div');
+  row.style.cssText = 'padding:5px 0; border-bottom:1px solid #f1f5f9;';
+  const top = document.createElement('div');
+  top.style.cssText = 'display:flex; gap:8px; align-items:baseline;';
+  const idx = document.createElement('span'); idx.style.cssText = 'color:#94a3b8;min-width:34px;';
+  idx.textContent = rec.index + '/' + rec.total;
+  const tag = document.createElement('span');
+  tag.style.cssText = 'color:#2563eb;font-weight:600;';
+  tag.textContent = '…';
+  const nm = document.createElement('span'); nm.style.cssText = 'word-break:break-all;';
+  nm.textContent = rec.name;
+  top.appendChild(idx); top.appendChild(tag); top.appendChild(nm);
+  row.appendChild(top);
+  const det = document.createElement('div');
+  det.style.cssText = 'margin-left:42px;color:#64748b;word-break:break-all;';
+  det.textContent = '排队中…';
+  row.appendChild(det);
+  list.appendChild(row);
+  list.scrollTop = list.scrollHeight;
+  return row;
+}
+
+function updateBatchStage(row, rec) {
+  if (!row) return;
+  const det = row.children[1];
+  det.textContent = `阶段：${rec.stage} · 模块：${rec.module}`;
+}
+
+function updateBatchQAError(row, rec) {
+  if (!row) return;
+  const det = row.children[1];
+  det.style.color = '#dc2626';
+  det.textContent = `QA 生成失败：${rec.error || '未知错误'}（结构化抽取不受影响）`;
+}
+
+function finishBatchRow(row, rec) {
+  if (!row) return;
+  const top = row.children[0];
+  const tag = top.children[1];
+  const det = row.children[1];
+  if (rec.status === 'ok') {
+    tag.style.color = '#16a34a';
+    tag.textContent = '✓';
+    det.style.color = '#64748b';
+    const cat = rec.morphology_category ? ` · 形貌分类：${rec.morphology_category}` : '';
+    const qa = rec.qa_count ? ` · QA：${rec.qa_count} 条` : '';
+    det.textContent = '文件夹：' + rec.folder + cat + qa;
+  } else {
+    tag.style.color = '#dc2626';
+    tag.textContent = '✗';
+    det.style.color = '#dc2626';
+    det.textContent = rec.error || '失败';
+  }
+}
+
+function downloadJSON() {
+  if (!currentResult) return;
+  const blob = new Blob([JSON.stringify(currentResult, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = currentName + '.json'; a.click();
+  URL.revokeObjectURL(url);
+}
+
+async function copyJSON() {
+  if (!currentResult) return;
+  try { await navigator.clipboard.writeText(JSON.stringify(currentResult, null, 2)); setStatus('已复制到剪贴板', 'ok'); }
+  catch (e) { setStatus('复制失败：' + e.message, 'err'); }
+}
+</script>
+</body>
+</html>

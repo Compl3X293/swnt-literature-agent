@@ -1,0 +1,87 @@
+# ===============================================================
+# SWNT 文献结构化抽取 Agent — 配置模板（config.example.yaml）
+# ---------------------------------------------------------------
+# 使用方法：
+#   1) 复制本文件为 config.yaml（同目录），填入自己的 API Key / 模型；
+#   2) 或保持密钥不落盘：设置 api_key_env，并在系统环境变量中提供对应变量；
+#   3) exe 运行时也可用 SWNT_CONFIG 环境变量指向任意外部 config.yaml（优先级最高）。
+#
+# 安全提示：config.yaml 含密钥，禁止提交到 Git、禁止随 exe 一起分发。
+# ===============================================================
+
+# Schema 路径（相对于本配置文件所在目录）
+schema_path: ../SWNT_schema.json
+
+# 默认 LLM（对应下方 llm_providers 中的 name）
+default_provider: my-llm
+
+# 分层模型（性能优化，可选）：
+#   candidate/review/qa 等非关键阶段可用更快的模型；resolve 建议保留强模型。
+#   省略某个阶段 = 使用 default_provider；整块删除 = 关闭分层。
+# stage_providers:
+#   candidate: my-fast-llm
+#   review: my-fast-llm
+#   qa: my-fast-llm
+
+# 模块并发（性能优化）：
+#   pipeline_module_workers > 1 时，一篇 PDF 的四个特性模块并发调用；
+#   pipeline_schedule: batch = 分三批(candidate→resolve→review)并发；module = 模块整体并发。
+pipeline_module_workers: 4
+pipeline_schedule: batch
+
+# ---------------------------------------------------------------
+# LLM 提供方（OpenAI 兼容接口 /v1/chat/completions）
+#   modal: text   -> 只发送 PDF 文本
+#          vision -> 发送每页渲染图像（多模态）
+#   api_key_env: 从指定环境变量读取密钥（推荐，避免密钥写入文件）
+#   也可用 api_key: "${MY_ENV_VAR}" 的占位符写法
+# ---------------------------------------------------------------
+llm_providers:
+  - name: my-llm
+    base_url: https://your-endpoint.example.com/v1
+    api_key_env: SWNT_API_KEY          # 或直接填 api_key: YOUR_API_KEY_HERE
+    model: your-model-name
+    modal: text
+    temperature: 0.0
+    max_tokens: 16000
+    timeout: 300
+    max_retries: 3
+
+  # 示例：更快的模型（可配合上方 stage_providers 使用）
+  # - name: my-fast-llm
+  #   base_url: https://your-endpoint.example.com/v1
+  #   api_key_env: SWNT_API_KEY
+  #   model: your-fast-model
+  #   modal: text
+  #   temperature: 0.0
+  #   max_tokens: 8000
+  #   timeout: 120
+  #   max_retries: 2
+
+  # 示例：多模态模型（可识别图表；也可作为 OCR 模型）
+  # - name: my-vision-llm
+  #   base_url: https://your-endpoint.example.com/v1
+  #   api_key_env: SWNT_API_KEY
+  #   model: your-vision-model
+  #   modal: vision
+  #   temperature: 0.0
+  #   max_tokens: 8000
+  #   timeout: 300
+  #   max_retries: 2
+
+# ---------------------------------------------------------------
+# OCR 预处理（可选）：抽取前先逐页 OCR 成文本，再结构化抽取
+#   enabled: true 时启用；OCR 失败会自动回退到 PyMuPDF 本地取文
+# ---------------------------------------------------------------
+ocr:
+  enabled: false
+  base_url: https://your-endpoint.example.com/v1
+  api_key_env: SWNT_API_KEY
+  model: your-ocr-or-vision-model
+  modal: vision
+  temperature: 0.0
+  max_tokens: 8000
+  timeout: 300
+  max_retries: 2
+  dpi: 150
+  max_pages: null

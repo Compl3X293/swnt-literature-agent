@@ -1,0 +1,208 @@
+{
+  "catalyst_property": {
+    "type": "object",
+    "required": true,
+    "description": "Information regarding the identification and active species of the catalyst used for SWNT synthesis.",
+    "introduced_in_round": 0,
+    "properties": {
+      "catalyst_identification": {
+        "type": "string",
+        "required": true,
+        "description": "The specific name or identifier assigned to the catalyst in the study.",
+        "introduced_in_round": 0
+      },
+      "active_species": {
+        "type": "array",
+        "required": true,
+        "description": "List of active metal or species responsible for catalysis.",
+        "introduced_in_round": 0,
+        "items": {
+          "type": "object",
+          "properties": {
+            "element": {
+              "type": "string",
+              "introduced_in_round": 0
+            },
+            "role": {
+              "type": "string",
+              "description": "e.g., active_site, promoter, cocatalyst",
+              "introduced_in_round": 0
+            },
+            "state": {
+              "type": "string",
+              "description": "e.g., metallic, oxide, cluster, single_atom",
+              "introduced_in_round": 0
+            }
+          }
+        }
+      }
+    }
+  },
+  "support_material": {
+    "type": "object",
+    "required": false,
+    "description": "Details about the support material. (Low priority for simulation/computational literature.)",
+    "introduced_in_round": 0,
+    "properties": {
+      "name": {
+        "type": "string",
+        "introduced_in_round": 0
+      },
+      "substrate_bulk_support": {
+        "type": "string",
+        "description": "Substrate or bulk support material on which the catalyst is deposited.",
+        "introduced_in_round": 0
+      },
+      "chemical_composition": {
+        "type": "string",
+        "introduced_in_round": 0
+      }
+    }
+  },
+  "synthesis_process": {
+    "type": "object",
+    "required": false,
+    "description": "Methodology used to synthesize the SWNTs. (Low priority for simulation/computational literature.)",
+    "introduced_in_round": 0,
+    "properties": {
+      "synthesis_strategy": {
+        "type": "string",
+        "description": "e.g., CVD, PECVD, floating catalyst, CoMoCAT",
+        "introduced_in_round": 0,
+        "required": false
+      },
+      "precursor_molecule_species": {
+        "type": "array",
+        "description": "List of precursor molecule species used as carbon source.",
+        "introduced_in_round": 0,
+        "items": {
+          "type": "string"
+        },
+        "required": false
+      },
+      "reaction_temperature_celsius": {
+        "type": "number",
+        "description": "SWNT synthesis reaction temperature in degrees Celsius.",
+        "introduced_in_round": 0,
+        "required": false
+      },
+      "inlet_gas_component": {
+        "type": "array",
+        "description": "Inlet gas components with their pressure or flowrate.",
+        "introduced_in_round": 0,
+        "items": {
+          "type": "object",
+          "properties": {
+            "component_name": {
+              "type": "string",
+              "description": "Name of the inlet gas component, e.g., CH4, C2H2, H2, Ar",
+              "introduced_in_round": 0
+            },
+            "pressure": {
+              "type": "object",
+              "description": "Pressure of the gas component.",
+              "introduced_in_round": 0,
+              "properties": {
+                "value": {
+                  "type": "number",
+                  "introduced_in_round": 0
+                },
+                "unit": {
+                  "type": "string",
+                  "introduced_in_round": 0
+                }
+              }
+            },
+            "flowrate": {
+              "type": "object",
+              "description": "Flowrate of the gas component.",
+              "introduced_in_round": 0,
+              "properties": {
+                "value": {
+                  "type": "number",
+                  "introduced_in_round": 0
+                },
+                "unit": {
+                  "type": "string",
+                  "introduced_in_round": 0
+                }
+              }
+            }
+          }
+        },
+        "required": false
+      }
+    }
+  },
+  "swnt_property": {
+    "type": "object",
+    "required": false,
+    "description": "Properties of the synthesized SWNTs.",
+    "introduced_in_round": 0,
+    "properties": {
+      "swnt_morphology": {
+        "type": "string",
+        "description": "e.g., powder, horizontally aligned SWNT, random network, vertically aligned SWNT. (Low priority for simulation/computational literature.)",
+        "introduced_in_round": 0,
+        "required": false
+      },
+      "swnt_density_tubes_per_um": {
+        "type": "number",
+        "description": "Areal density of SWNTs in tubes per micrometer (tubes/μm), typically reported for horizontally or vertically aligned SWNT arrays. Extract from text, tables, or SEM/TEM/AFM images when reported. (Low priority for simulation/computational literature.)",
+        "introduced_in_round": 0,
+        "required": false
+      },
+      "swnt_diameter_nm": {
+        "type": "number",
+        "description": "Diameter of the synthesized SWNTs in nanometers (nm). Extract the representative/mean diameter reported in the text, tables, or HRTEM/Raman/optical measurements (e.g., 1.2). If only a range is reported (e.g., 1.0-1.4 nm), use the midpoint and mention the range in the supporting evidence. (Low priority for simulation/computational literature.)",
+        "introduced_in_round": 0,
+        "required": false
+      },
+      "swnt_diameter_range_nm": {
+        "type": "array",
+        "description": "Diameter distribution range reported for the SWNT sample, as [min, max] in nanometers (nm). Only fill when the paper explicitly reports a distribution range; each entry is a single value so a two-value range is stored as two array entries in ascending order (e.g., [0.9, 1.5]).",
+        "introduced_in_round": 0,
+        "items": {
+          "type": "number"
+        },
+        "required": false
+      },
+      "swnt_chirality": {
+        "type": "array",
+        "description": "List of chiralities present in the sample. Extract one array entry per distinct (n, m) chirality reported in the paper, each with its own abundance; a single PDF commonly reports multiple parallel chiralities (e.g., (6,5) 38%, (7,6) 27%, (8,7) 15%). Do not collapse to a single representative chirality.",
+        "introduced_in_round": 0,
+        "items": {
+          "type": "object",
+          "properties": {
+            "chirality_label": {
+              "type": "string",
+              "description": "Human-readable chirality notation as printed in the paper, e.g., (6,5), (9,8), (16,0).",
+              "introduced_in_round": 0
+            },
+            "chirality_index_n": {
+              "type": "number",
+              "description": "Chirality index n of the (n, m) indices.",
+              "introduced_in_round": 0
+            },
+            "chirality_index_m": {
+              "type": "number",
+              "description": "Chirality index m of the (n, m) indices.",
+              "introduced_in_round": 0
+            },
+            "nanotube_type": {
+              "type": "string",
+              "description": "Electronic type derived from the chirality: semiconducting or metallic. (n - m) divisible by 3 -> metallic, otherwise semiconducting.",
+              "introduced_in_round": 0
+            },
+            "percentage": {
+              "type": "number",
+              "description": "Percentage abundance of this chirality in the sample (0-100).",
+              "introduced_in_round": 0
+            }
+          }
+        },
+        "required": false
+      }
+    }
+  }
+}

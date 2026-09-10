@@ -1,0 +1,8 @@
+1. catalyst property
+including: catalyst identification; catalyst active species (element, role, state); 
+2. support material
+including: name, substrate/bulk support, chemical compositon
+3. synthesis process
+including: synthesis strategy; precursor molecule species; SWNT synthesis reaction temperature; inlet gas component (component 1 (name, pressure/flowrate), component 2 (name, pressure/flowrate), etc); 
+4. SWNT property
+including: SWNT morphology (e.g. powder, horizontally aligned SWNT, random network, vertically aligned SWNT); SWNT diameter (nm, representative/mean value); SWNT diameter distribution range (nm, [min, max] when reported); SWNT density (tubes/μm); SWNT chirality(chirality 1 (chirality index (n, m), percentage), chirality 1 (chirality index (n, m), percentage), etc); 

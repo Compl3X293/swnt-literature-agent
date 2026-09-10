@@ -1,0 +1,144 @@
+# ============================================================
+# SWNT 文献结构化抽取 Agent — .gitignore
+# 规则分节：①密钥与本地配置 ②虚拟环境 ③Python 缓存 ④打包产物
+#          ⑤文献 PDF（待处理语料） ⑥结构化抽取产物 JSON/文本
+#          ⑦运行日志与临时文件 ⑧IDE/OS ⑨其他大文件
+# 说明：带 ! 的规则为“例外保留”，务必放在对应忽略规则之后。
+# ============================================================
+
+# ------------------------------------------------------------
+# 1. 密钥与本地配置（含 API Key，禁止上传）
+# ------------------------------------------------------------
+agent/config.yaml
+agent/config.yaml.bak
+agent/config.local.yaml
+config.yaml.local
+.env
+.env.*
+*.env
+*secrets*.yaml
+*.pem
+*.key
+
+# 脱敏模板必须入库（供他人复现配置），放在忽略规则之后作为例外
+!agent/config.example.yaml
+
+# 桌面版本地设置（含本机绝对路径）：exe 模式写入 %LOCALAPPDATA%\SWNT-Agent
+desktop_settings.json
+**/desktop_settings.json
+
+# ------------------------------------------------------------
+# 2. 虚拟环境（体积大、与机器绑定，禁止上传）
+# ------------------------------------------------------------
+.venv-build/
+.venv/
+venv/
+env/
+ENV/
+virtualenv/
+**/.venv-build/
+**/site-packages/
+
+# ------------------------------------------------------------
+# 3. Python 缓存与编译产物
+# ------------------------------------------------------------
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+
+# ------------------------------------------------------------
+# 4. 打包产物（PyInstaller）
+# ------------------------------------------------------------
+agent/build/
+agent/dist/
+agent/*.spec
+*.toc
+*.manifest
+# 说明：exe 目录内可能出现 config.example.yaml（脱敏模板，可随 exe 分发）；
+#       含真实密钥的 config.yaml 已单独忽略，且新版 exe 不再自动写出该文件
+
+# ------------------------------------------------------------
+# 5. 文献 PDF 语料（体积大，不入库）
+# ------------------------------------------------------------
+*.pdf
+*.PDF
+# 既有语料目录（保留原有忽略行为）
+CNT Growth pdfs(all kind)/
+SWNT literature pdfs/
+107竞赛作品简介.pdf
+
+# ------------------------------------------------------------
+# 6. 结构化抽取产物（可随时由 PDF 重新生成）
+# ------------------------------------------------------------
+# 6.1 三阶段抽取产物
+candidate_*.json
+resolve_*.raw.txt
+review_*.raw.txt
+*_extract.json
+*_qa.json
+*_qa.raw.txt
+schema.json
+
+# 6.2 实验假设 Agent 产物
+hypotheses_*.json
+hypotheses_*.raw.txt
+hypotheses_final.json
+rag_retrieval_log.json
+
+# 6.3 RAG 索引与检索缓存
+rag_index.json
+_tmp_rag_index.json
+
+# 6.4 形貌分类归档目录（结果副本）
+_by_morphology/
+
+# 6.5 其他抽取结果示例目录（保留原有忽略行为）
+other work example/
+
+# 如需保留某个示例输出用于文档展示，可在其后追加例外，例如：
+# !other work example/schema.final.json
+
+# ------------------------------------------------------------
+# 7. 运行日志与临时文件
+# ------------------------------------------------------------
+*.log
+llm_perf.ndjson
+desktop_app_error.log
+build_log.txt
+_tmp_*
+*.tmp
+~$*
+*.ndjson
+
+# ------------------------------------------------------------
+# 8. IDE / 编辑器 / 操作系统
+# ------------------------------------------------------------
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# ------------------------------------------------------------
+# 9. 需保留的核心文件（防误伤，列出以便核对；不需要可删除本段）
+#    - agent/*.py           源码（含 app.py / pipeline.py 等）
+#    - agent/requirements.txt
+#    - agent/static/index.html
+#    - SWNT_schema.json     Schema 定义（数据契约，必须入库）
+#    - SWNT-schema.txt      Schema 文本说明
+#    - docs/*.md            项目文档
+#    - .gitignore / README
+# ------------------------------------------------------------
+!SWNT_schema.json
+!SWNT-schema.txt
+!agent/requirements.txt
