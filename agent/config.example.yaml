@@ -29,12 +29,21 @@ default_provider: my-llm
 pipeline_module_workers: 4
 pipeline_schedule: batch
 
+# 跨论文并发（性能优化）：多篇 PDF 同时处理。峰值并发 =
+# batch_paper_workers × pipeline_module_workers，需结合网关限速调整（默认 1 = 逐篇串行）。
+batch_paper_workers: 1
+
+# 上传接口文件大小上限（MB）。
+upload_max_mb: 200
+
 # ---------------------------------------------------------------
 # LLM 提供方（OpenAI 兼容接口 /v1/chat/completions）
 #   modal: text   -> 只发送 PDF 文本
 #          vision -> 发送每页渲染图像（多模态）
 #   api_key_env: 从指定环境变量读取密钥（推荐，避免密钥写入文件）
 #   也可用 api_key: "${MY_ENV_VAR}" 的占位符写法
+#   max_concurrency: 该 provider 的最大并发请求数（可选，>0 生效；默认不限）
+#   json_mode: true 时向网关传 response_format={"type":"json_object"}（网关支持才开启）
 # ---------------------------------------------------------------
 llm_providers:
   - name: my-llm
@@ -46,6 +55,8 @@ llm_providers:
     max_tokens: 16000
     timeout: 300
     max_retries: 3
+    # max_concurrency: 8
+    # json_mode: true
 
   # 示例：更快的模型（可配合上方 stage_providers 使用）
   # - name: my-fast-llm

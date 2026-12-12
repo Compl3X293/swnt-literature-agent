@@ -1,93 +1,116 @@
-# SWNT literature Agent
+# SWNT 文献结构化抽取 Agent
 
+面向单壁碳纳米管（SWNT）生长文献的端到端智能体流水线：
+**PDF → 三阶段结构化抽取（candidate / resolve / review）→ QA 数据集 → RAG 检索 → 实验假设生成**。
 
+配套 FastAPI Web 界面、Tkinter 桌面版与可双击运行的独立 exe。
 
-## Getting started
+## 功能总览
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+- **三阶段结构化抽取**：按 `SWNT_schema.json` 对每篇论文抽取
+  `catalyst_property / support_material / synthesis_process / swnt_property` 四个模块；
+  review 阶段基于 candidate 逐字证据与确定性校验规则核对事实。
+- **QA 数据集生成**：以结构化结果为核心生成方法→结果因果问答，强制覆盖
+  “催化剂 → 手性 / 直径 / 密度”映射；evidence 字段与原文做 grounding 校验。
+- **RAG 检索**：结构化结果 + QA 对构建 BM25 知识库，支持独立检索、假设增强与文献对话。
+- **实验假设 Agent**：提出 5 个假设 → 四维评分筛选 2 个 →（可选）1 轮批评-改进。
+- **批量处理**：篇内模块并发 + 可配置的跨论文并发；manifest 指纹断点续传。
+- **形态分类归档**、**分层模型提速**、**OCR 预处理**、**JSON 截断修复与自愈重试**。
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
-
-## Add your files
-
-* [Create](https://docs.gitlab.com/user/project/repository/web_editor/#create-a-file) or [upload](https://docs.gitlab.com/user/project/repository/web_editor/#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+## 目录结构
 
 ```
-cd existing_repo
-git remote add origin https://git.ustc.edu.cn/junxiaoli/swnt-literature-agent.git
-git branch -M main
-git push -uf origin main
+agent/                 应用主目录
+  app.py               FastAPI 后端（Web 界面 / REST API）
+  desktop_app.py       桌面版（Tkinter，四页面）
+  pipeline.py          三阶段流水线 + manifest 断点续传 + 形貌分类
+  llm_client.py        LLM 调用、JSON 解析/修复、QA 生成、重试与限流
+  hypothesis_agent.py  实验假设 Agent
+  rag_retriever.py     BM25 检索
+  validators.py        领域确定性校验（手性金属性/百分比/直径区间）
+  runtime_config.py    共享配置加载与解析
+  io_utils.py          原子写工具
+  ocr_client.py        OCR 预处理（可选）
+  pdf_extractor.py     PyMuPDF 文本/图像抽取
+  schema_loader.py     Schema 加载、提示词描述与轻量结构校验
+  static/index.html    Web 前端（单文件 SPA）
+  tests/               unittest 回归测试
+  config.example.yaml  配置模板（入库）
+  config.yaml          本地配置（含密钥，已被 .gitignore 忽略）
+SWNT_schema.json       抽取目标 Schema（数据契约）
+docs/                  设计/工作流/打包/性能/进度文档
 ```
 
-## Integrate with your tools
+## 快速开始（源码运行）
 
-* [Set up project integrations](https://git.ustc.edu.cn/junxiaoli/swnt-literature-agent/-/settings/integrations)
+```powershell
+cd agent
+pip install -r requirements.txt
 
-## Collaborate with your team
+# 1) 复制配置模板并填写自己的 LLM 入口/密钥
+copy config.example.yaml config.yaml
 
-* [Invite team members and collaborators](https://docs.gitlab.com/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/user/project/merge_requests/creating_merge_requests/)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+# 2A) Web 版
+python app.py                    # http://127.0.0.1:8002 ，接口文档 /docs
 
-## Test and Deploy
+# 2B) 桌面版
+python run_desktop.py
+```
 
-Use the built-in continuous integration in GitLab.
+配置优先级：`SWNT_CONFIG` 环境变量 > `agent/config.yaml`。
+推荐用环境变量存放密钥（`api_key_env: SWNT_API_KEY`），不要把真实 Key 写进配置文件。
 
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/topics/autodevops/requirements/)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ci/environments/protected_environments/)
+## 打包 exe
 
-***
+```powershell
+cd agent
+python build_exe.py              # Web 版 onefile
+python build_exe.py --desktop    # 桌面版 onefile
+```
 
-# Editing this README
+构建脚本会检查 `config.yaml` 中是否残留真实 API Key；如确需携带当前配置打包，
+追加 `--allow-live-keys`。**对外分发前请使用脱敏配置或环境变量方式**。
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+## 输出结构
 
-## Suggestions for a good README
+每篇论文输出到 `<输出目录>/<title>/`：
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+```
+schema.json                  Schema 副本
+candidate_<module>.json      候选证据（逐字片段）
+candidate_<module>.raw.txt   模型原始返回
+resolve_<module>.raw.txt     结构化阶段原始返回
+review_<module>.raw.txt      审核阶段原始返回
+<title>_extract.json         最终结构化结果
+<title>_qa.json              QA 数据集（含 grounded 标记）
+_manifest.json               运行清单（schema 哈希/模型/耗时指纹，用于断点续传）
+```
 
-## Name
-Choose a self-explaining name for your project.
+`_by_morphology/<类别>/` 下保存按 SWNT 形貌归档的结果副本。
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+## 测试
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+```powershell
+cd agent
+python -m unittest discover -s tests -v
+```
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+覆盖：JSON 解析/截断修复、重试分类、领域校验、schema 轻量校验、标题唯一化、
+上下文预算、流水线端到端（mock LLM）与 FastAPI 端点冒烟。
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+## 安全须知
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+- 本工具默认仅绑定 `127.0.0.1`，接口可读取本机文件路径，**请勿对外暴露**。
+- `agent/config.yaml`、`.env`、`*.pem`、`*.key` 已被 `.gitignore` 忽略；
+  如密钥曾进入工作区副本（如 dist 打包产物），请轮换密钥。
+- 上传接口有大小限制（`upload_max_mb`，默认 200MB）。
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+## 文档
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
-
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
-
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
-
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
-
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
-
-## License
-For open source projects, say how it is licensed.
-
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+- [执行规则](docs/EXECUTION_RULES.md)
+- [工作流](docs/WORKFLOW.md)
+- [打包说明](docs/PACKAGING.md)
+- [性能诊断](docs/PERFORMANCE.md)
+- [项目进度](docs/PROJECT_PROGRESS.md)
+- [更新思路](docs/UPDATE_IDEAS.md)
+- [设计文档](docs/设计文档.md)

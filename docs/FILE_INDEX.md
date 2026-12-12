@@ -7,7 +7,7 @@
 ## 1. 顶层目录结构
 
 ```
-d:\PycharmProjects\SWNT agent demo\
+d:\PycharmProjects\SWNT agent-107\
 │
 ├── agent/                          # 应用主目录（Python 后端 + 前端静态文件）
 ├── CNT Growth pdfs(all kind)/     # CNT 生长相关 PDF 论文库（168 篇）
@@ -31,7 +31,11 @@ agent/
 ├── llm_client.py       # LLM 调用与结构化 JSON 解析（含截断修复/自愈重试/性能日志）
 ├── ocr_client.py       # OCR 预处理模块（OpenAI 协议，PDF 逐页转文本）
 ├── pdf_extractor.py    # PDF 文本/图像抽取（PyMuPDF）
-├── schema_loader.py    # Schema 加载与字段说明文本生成
+├── schema_loader.py    # Schema 加载、字段说明文本生成与轻量结构校验
+├── runtime_config.py   # 共享配置加载与派生解析（Web/桌面/脚本共用）
+├── io_utils.py         # 原子写工具（防中断截断文件）
+├── validators.py       # 领域确定性校验（手性金属性/百分比/直径区间）
+├── tests/              # unittest 回归测试（JSON/校验/流水线 mock/API 冒烟）
 ├── run_exe.py          # Web 版 exe 启动入口（资源准备 + 启动服务 + 自动开浏览器）
 ├── config.example.yaml # 配置模板（脱敏，可安全入库/分发）
 ├── desktop_app.py      # 桌面版原生 Tkinter GUI（模型/页数/批量/模拟实验窗口）
@@ -72,14 +76,16 @@ agent/
 | `GET /api/schema` | 143–145 | 返回当前 Schema |
 | `POST /api/extract` | 148–160 | 按路径单篇抽取（单次模式） |
 | `POST /api/extract_upload` | 163–186 | 上传文件单篇抽取 |
-| `POST /api/extract_pipeline` | 188–224 | 按路径单篇三阶段流水线 |
-| `POST /api/extract_batch` | 227–297 | 批量处理（NDJSON 流） |
-| `POST /api/generate_qa` | 299–332 | 按路径生成 QA 数据集 |
-| `POST /api/generate_qa_upload` | 335–368 | 上传文件生成 QA |
-| `POST /api/hypothesis/run` | 371–454 | 实验假设 Agent（提出 5 个 → 筛选 2 个 → 迭代优化，可选 RAG 增强） |
-| `POST /api/rag/search` | 457–509 | RAG 检索（BM25，可持久化索引） |
-| `_select_provider()` | 511–521 | 按名称选择 LLM 提供方配置 |
-| `__main__` | 524–526 | 启动 Uvicorn 服务（127.0.0.1:8002） |
+| `POST /api/extract_pipeline` | 188–229 | 按路径单篇三阶段流水线 |
+| `POST /api/extract_batch` | 231–311 | 批量处理（NDJSON 流） |
+| `_find_sibling_extract()` | 313–330 | 按同名规则查找该 PDF 已生成的结构化抽取结果（深度受限） |
+| `_load_sibling_extract()` | 332–343 | 加载同名抽取结果，供单篇 QA 生成复用；失败返回 (None, None) |
+| `POST /api/generate_qa` | 345–387 | 按路径生成 QA 数据集（自动复用同名抽取结果，启用催化剂→性质映射） |
+| `POST /api/generate_qa_upload` | 389–423 | 上传文件生成 QA |
+| `POST /api/hypothesis/run` | 425–513 | 实验假设 Agent（提出 5 个 → 筛选 2 个 → 迭代优化，可选 RAG 增强） |
+| `POST /api/rag/search` | 515–567 | RAG 检索（BM25，可持久化索引） |
+| `_select_provider()` | 569–580 | 按名称选择 LLM 提供方配置 |
+| `__main__` | 614–616 | 启动 Uvicorn 服务（127.0.0.1:8002） |
 
 ### 2.2 `pipeline.py` — 三阶段流水线编排器
 
@@ -113,7 +119,8 @@ agent/
 ├── resolve_<module>.raw.txt
 ├── review_<module>.raw.txt
 ├── <title>_extract.json                  # 最终合并结果
-└── <title>_qa.json + .raw.txt            # QA 数据集（可选）
+├── <title>_qa.json + .raw.txt            # QA 数据集（可选，含 grounded 标记）
+└── _manifest.json                        # 运行清单（schema 哈希/模型/PDF 指纹，用于断点续传）
 ```
 
 ### 2.3 `llm_client.py` — LLM 调用与 JSON 解析
@@ -146,8 +153,14 @@ agent/
 | `review_module()` | 400–415 | 阶段3：审核 |
 | `apply_review()` | 417–424 | 根据 review 结果决定最终数据 |
 | `parse_json()` / `parse_json_array()` | 426–451 | JSON 对象/数组提取 |
-| `QA_SYSTEM_PROMPT` | 454–491 | QA 生成系统提示词 |
-| `generate_qa_dataset()` | 494–544 | 生成碳纳米管合成相关问答对 |
+| `QA_SYSTEM_PROMPT` | 601–664 | QA 生成系统提示词（含强制模式 3：催化剂 → 手性 / 直径 / 密度映射） |
+| `_PROPERTY_QA_SPECS` | 666–701 | 手性 / 直径 / 密度三类映射 QA 的字段、关键词与问句模板 |
+| `_fmt_field_value()` / `_get_structured_field()` | 703–721 | 结构化字段读取与格式化（模块内取值，顶层兜底） |
+| `_catalyst_descriptor()` | 723–746 | 由 catalyst_property / support_material / synthesis_process 拼出催化剂描述 |
+| `_has_property_qa()` | 748–759 | 判断已有 QA 是否已覆盖某性质映射（category 或"性质词+catalyst"命中） |
+| `_mapping_qa_from_spec()` | 761–782 | 按 spec 由结构化数据构造单条映射 QA（缺字段返回 None） |
+| `_augment_property_mapping_qa()` | 784–798 | 兜底补齐 LLM 遗漏的映射 QA（数值全部来自结构化字段，不虚构；受 num_pairs 上限约束） |
+| `generate_qa_dataset()` | 800–864 | 生成问答对（结构化数据为核心 + 全文补充；含映射 QA 与兜底） |
 
 ### 2.4 `hypothesis_agent.py` — 实验假设 Agent
 

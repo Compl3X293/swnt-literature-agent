@@ -32,11 +32,11 @@ import queue
 import sys
 import threading
 import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-import yaml
-
+import runtime_config
 from hypothesis_agent import (
     build_literature_context,
     collect_literature,
@@ -44,17 +44,19 @@ from hypothesis_agent import (
     run_hypothesis_agent,
 )
 from llm_client import _chat, user_data_dir
-from pipeline import _safe_title, run_pipeline
+from pipeline import (
+    assign_unique_titles,
+    build_fingerprint,
+    paper_status,
+    run_pipeline,
+)
 from rag_retriever import build_rag_index, format_rag_results
 from schema_loader import load_schema
 
 BASE_DIR = Path(__file__).resolve().parent
-CONFIG_PATH = BASE_DIR / "config.yaml"
+CONFIG, CONFIG_PATH = runtime_config.load_app_config()
 
-with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-    CONFIG = yaml.safe_load(f)
-
-SCHEMA_PATH = (BASE_DIR / CONFIG.get("schema_path", "../SWNT_schema.json")).resolve()
+SCHEMA_PATH = runtime_config.schema_path(CONFIG, CONFIG_PATH.parent)
 SCHEMA = load_schema(SCHEMA_PATH)
 
 # ===================== 视觉规范（全局统一） =====================
@@ -289,7 +291,7 @@ class DesktopApp:
 
     def __init__(self, root):
         self.root = root
-        root.title("SWNT 文献结构化抽取 Agent（桌面版）")
+        root.title("SWNT literature structured extraction Agent (desktop)")
         root.geometry(f"{int(1120 * UI_SCALE)}x{int(780 * UI_SCALE)}")
         root.minsize(int(980 * UI_SCALE), int(700 * UI_SCALE))
         root.configure(bg=WINDOW_BG)
@@ -357,19 +359,19 @@ class DesktopApp:
         dot = tk.Canvas(header, width=12, height=12, bg=PRIMARY, highlightthickness=0)
         dot.pack(side="left", padx=(20, 10), pady=22)
         dot.create_oval(0, 0, 12, 12, fill="#FFFFFF", outline="")
-        tk.Label(header, text="SWNT 文献结构化抽取 Agent", bg=PRIMARY,
+        tk.Label(header, text="SWNT literature structured extraction Agent", bg=PRIMARY,
                  fg="#FFFFFF", font=FONT_TITLE).pack(side="left", pady=10)
-        tk.Label(header, text="批量抽取 · 数据集 · 实验假设 · 文献对话", bg=PRIMARY,
+        tk.Label(header, text="v1.0", bg=PRIMARY,
                  fg=PRIMARY_LIGHT, font=FONT_BODY).pack(side="right", padx=20)
 
         # 导航栏
         navbar = tk.Frame(self.root, bg=WINDOW_BG)
         navbar.pack(fill="x", padx=16, pady=(12, 0))
         self.nav_buttons = {}
-        for key, label in ((self.PAGE_FILES, "文件处理"),
-                           (self.PAGE_JSON, "JSON 列表"),
-                           (self.PAGE_HYPOTHESIS, "实验假设"),
-                           (self.PAGE_CHAT, "文献对话")):
+        for key, label in ((self.PAGE_FILES, "File Processing"),
+                           (self.PAGE_JSON, "JSON List"),
+                           (self.PAGE_HYPOTHESIS, "Experimental Hypothesis"),
+                           (self.PAGE_CHAT, "Literature Conversation")):
             btn = NavButton(navbar, label, lambda k=key: self._switch_page(k))
             btn.pack(side="left", padx=(0, 8))
             self.nav_buttons[key] = btn
@@ -544,8 +546,9 @@ class DesktopApp:
                                       font=FONT_SMALL)
         self.hyp_dir_label.pack(side="right")
 
-        tk.Label(card, text="流程：基于已收集的结构化数据与 QA 数据集，每轮提出 5 个实验假设 → "
-                            "四维评分（新颖性/可行性/影响力/证据支撑）筛选最优 2 个 → 批评-改进迭代优化 2 轮",
+        tk.Label(card, text="流程：基于已收集的结构化数据与 QA 数据集，提出 5 个实验假设 → "
+                            "四维评分（新颖性/可行性/影响力/证据支撑）筛选最优 2 个；"
+                            "勾选「启用迭代优化 refine」后追加 1 轮批评-改进（默认快速模式，5→2 直接出方案）",
                  bg=CARD_BG, fg=TEXT_2, font=FONT_SMALL, wraplength=760,
                  justify="left").pack(anchor="w", padx=16, pady=(2, 6))
 
@@ -774,15 +777,13 @@ class DesktopApp:
         """
         try:
             frozen = getattr(sys, "frozen", False)
+            env_cfg = os.environ.get("SWNT_CONFIG", "").strip()
+            source = "SWNT_CONFIG 环境变量" if env_cfg and Path(env_cfg).is_file() else \
+                     ("exe 同目录 config.yaml" if frozen and (Path(sys.executable).parent / "config.yaml").is_file()
+                      else "内置/默认 config.yaml")
+            self._log(f"[配置] 生效配置（{source}，共 {len(self.providers)} 个模型）: {CONFIG_PATH}")
             if frozen:
-                side = Path(sys.executable).parent / "config.yaml"
-                if side.is_file():
-                    self._log(f"[配置] 生效配置: exe 同目录 config.yaml（共 {len(self.providers)} 个模型）: {side}")
-                    self._log("[配置] 修改该文件后重启软件即可生效（新增/删除 API 无需重新打包）。")
-                    return
-            self._log(f"[配置] 生效配置: 内置打包 config.yaml（共 {len(self.providers)} 个模型）: {CONFIG_PATH}")
-            if frozen:
-                self._log("[配置] 新增模型方法: ① 把修改后的 config.yaml 放到 exe 同目录并重启；② 或修改源码后重新打包。")
+                self._log("[配置] 新增模型方法: ① 修改 exe 同目录 config.yaml；② 或用 SWNT_CONFIG 指向外部配置；修改后重启生效。")
         except Exception:
             pass
 
@@ -1026,52 +1027,23 @@ class DesktopApp:
 
     def _stage_providers_map(self):
         """从 config.yaml 的 stage_providers 解析分层模型映射（仅保留可解析项）。"""
-        sp = CONFIG.get("stage_providers") or {}
-        mapping = {}
-        if isinstance(sp, dict):
-            for stage, name in sp.items():
-                if isinstance(name, str) and name and name in self.providers:
-                    mapping[stage] = self.providers[name]
-        return mapping or None
+        return runtime_config.stage_providers_map(CONFIG, self.providers)
 
     def _module_workers(self):
         """模块并发数：config.yaml pipeline_module_workers（默认 1 = 串行）。"""
-        try:
-            return max(1, int(CONFIG.get("pipeline_module_workers", 1)))
-        except Exception:
-            return 1
+        return runtime_config.module_workers(CONFIG)
 
     def _pipeline_schedule(self):
         """三批/模块调度：config.yaml pipeline_schedule（默认 batch 三批并发）。"""
-        s = CONFIG.get("pipeline_schedule", "batch")
-        return s if s in ("batch", "module") else "batch"
+        return runtime_config.pipeline_schedule(CONFIG)
 
     def _ocr_config(self):
         """OCR 预处理配置：config.yaml 的 ocr 段（未启用返回 None）。"""
-        cfg = CONFIG.get("ocr")
-        return cfg if isinstance(cfg, dict) and cfg.get("enabled") else None
+        return runtime_config.ocr_config(CONFIG)
 
     def _stop_batch(self):
         self.stop_event.set()
         self._log("停止请求已发出（将在当前阶段结束后中断）…")
-
-    @staticmethod
-    def _already_done(pdf, out_dir, gen_qa):
-        """判断该 PDF 是否已完成抽取（用于断点续传跳过）。
-
-        判定依据（与 run_pipeline 的落盘规则一致，复用 pipeline._safe_title）：
-          - 必须存在 <out_dir>/<title>/<title>_extract.json
-          - 若勾选了生成 QA，还需存在 <out_dir>/<title>/<title>_qa.json
-        中断时未写完的文献（缺 _extract.json）仍会被重新处理。
-        """
-        title = _safe_title(pdf)
-        paper_dir = os.path.join(out_dir, title)
-        extract_file = os.path.join(paper_dir, f"{title}_extract.json")
-        if not os.path.isfile(extract_file):
-            return False
-        if gen_qa and not os.path.isfile(os.path.join(paper_dir, f"{title}_qa.json")):
-            return False
-        return True
 
     def _batch_worker(self, provider, folder, out_dir, max_pages, recursive, gen_qa, resume,
                       stage_providers=None, module_workers=1, schedule="batch", ocr_cfg=None):
@@ -1085,50 +1057,80 @@ class DesktopApp:
             if total == 0:
                 self.ui_queue.put(("batch_error", f"文件夹内未找到 PDF: {folder}"))
                 return
+            titles = assign_unique_titles(pdfs)
+            fingerprint = build_fingerprint(SCHEMA, provider, stage_providers, gen_qa)
+            paper_workers = runtime_config.batch_paper_workers(CONFIG)
             self.ui_queue.put(("log", f"共找到 {total} 个 PDF，输出目录: {out_dir}"))
-            ok = fail = skipped = 0
-            for i, pdf in enumerate(pdfs, 1):
-                if self.stop_event.is_set():
-                    self.ui_queue.put(("log", "批量处理已中断。"))
-                    self.ui_queue.put(("batch_error", "用户中断"))
-                    return
+            if paper_workers > 1:
+                self.ui_queue.put(("log", f"跨论文并发: {paper_workers} 篇同时处理（config: batch_paper_workers）"))
+
+            counters = {"ok": 0, "fail": 0, "skipped": 0}
+            counters_lock = threading.Lock()
+
+            def process(index, pdf):
                 name = os.path.basename(pdf)
-                self.ui_queue.put(("progress", (i - 1, total, name)))
-                # 断点续传：已完成抽取（且勾选 QA 时 QA 也已生成）的文献直接跳过
-                if resume and self._already_done(pdf, out_dir, gen_qa):
-                    skipped += 1
-                    self.ui_queue.put(("log", f"[跳过] {name}（已有抽取结果，断点续传）"))
-                    self.ui_queue.put(("progress", (i, total, name)))
-                    continue
+                self.ui_queue.put(("progress", (index - 1, total, name)))
+                # 断点续传：manifest 指纹一致（schema/模型未变）才跳过；旧版无 manifest 产物按旧行为跳过
+                if resume:
+                    done, reason = paper_status(out_dir, titles[pdf], fingerprint, require_qa=gen_qa)
+                    if done:
+                        with counters_lock:
+                            counters["skipped"] += 1
+                        note = "已完成，指纹一致" if reason == "ok" else "旧版产物（无 manifest）"
+                        self.ui_queue.put(("log", f"[跳过] {name}（{note}）"))
+                        self.ui_queue.put(("progress", (index, total, name)))
+                        return
                 try:
                     done_ev = None
                     for ev in run_pipeline(provider, pdf, SCHEMA, out_dir,
                                            max_pages=max_pages, generate_qa=gen_qa,
                                            stage_providers=stage_providers,
                                            max_module_workers=module_workers,
-                                           schedule=schedule,
-                                           ocr_cfg=ocr_cfg):
+                                           schedule=schedule, ocr_cfg=ocr_cfg,
+                                           title=titles[pdf]):
                         if self.stop_event.is_set():
-                            self.ui_queue.put(("log", "批量处理已中断。"))
-                            self.ui_queue.put(("batch_error", "用户中断"))
                             return
                         if ev["event"] == "stage":
-                            self.ui_queue.put(("log", f"[{i}/{total}] {name} · {ev['module']} · {ev['stage']}"))
+                            self.ui_queue.put(("log", f"[{index}/{total}] {name} · {ev['module']} · {ev['stage']}"))
+                        elif ev["event"] == "validate":
+                            self.ui_queue.put(("log", f"[{index}/{total}] {name} · 校验提醒: "
+                                                      + "；".join(ev.get("warnings") or [])))
                         elif ev["event"] == "ocr_error":
-                            self.ui_queue.put(("log", f"[{i}/{total}] {name} · OCR 失败，已回退本地取文: {ev.get('error', '')}"))
+                            self.ui_queue.put(("log", f"[{index}/{total}] {name} · OCR 失败，已回退本地取文: {ev.get('error', '')}"))
                         elif ev["event"] == "qa_error":
-                            self.ui_queue.put(("log", f"[{i}/{total}] {name} · QA 生成失败: {ev.get('error', '')}"))
+                            self.ui_queue.put(("log", f"[{index}/{total}] {name} · QA 生成失败: {ev.get('error', '')}"))
                         elif ev["event"] == "done":
                             done_ev = ev
-                    ok += 1
+                    if self.stop_event.is_set():
+                        return
+                    with counters_lock:
+                        counters["ok"] += 1
                     qa_n = len(done_ev.get("qa_pairs") or []) if done_ev else 0
                     self.ui_queue.put(("log",
                                        f"[完成] {name} · 形貌分类: {done_ev.get('morphology_category')}"
                                        + (f" · QA: {qa_n} 条" if gen_qa else "")))
                 except Exception as e:
-                    fail += 1
+                    with counters_lock:
+                        counters["fail"] += 1
                     self.ui_queue.put(("log", f"[失败] {name}: {e}"))
-                self.ui_queue.put(("progress", (i, total, name)))
+                finally:
+                    self.ui_queue.put(("progress", (index, total, name)))
+
+            if paper_workers <= 1:
+                for i, pdf in enumerate(pdfs, 1):
+                    if self.stop_event.is_set():
+                        break
+                    process(i, pdf)
+            else:
+                with ThreadPoolExecutor(max_workers=paper_workers) as pool:
+                    list(pool.map(lambda t: process(*t), enumerate(pdfs, 1)))
+
+            if self.stop_event.is_set():
+                self.ui_queue.put(("log", "批量处理已中断。"))
+                self.ui_queue.put(("batch_error", "用户中断"))
+                return
+            with counters_lock:
+                ok, fail, skipped = counters["ok"], counters["fail"], counters["skipped"]
             self.ui_queue.put(("log", f"===== 批量处理结束: 成功 {ok} / 跳过 {skipped} / 失败 {fail} ====="))
             self.ui_queue.put(("batch_done", out_dir))
         except Exception as e:

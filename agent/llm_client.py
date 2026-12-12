@@ -13,14 +13,21 @@ import threading
 import time
 from openai import OpenAI
 
+from schema_loader import conforms
+
 logger = logging.getLogger(__name__)
 
 # ---- 客户端缓存：按 (base_url, api_key) 复用 OpenAI 实例，避免重复 TCP/TLS 握手 ----
 _CLIENT_CACHE = {}
 
+# ---- provider 并发信号量（可选限流）：provider 配置 max_concurrency > 0 时生效 ----
+_SEM_INIT_LOCK = threading.Lock()
+_PROVIDER_SEMS = {}
+
 # ---- 性能日志（监控）：记录每次 LLM 调用的耗时 / usage / 重试 / 结果 ----
 _PERF_LOCK = threading.Lock()
 _PERF_META_LOCAL = threading.local()   # 当前线程的调用点元数据（阶段/模块/PDF）
+_PERF_MAX_BYTES = 20 * 1024 * 1024     # 性能日志单文件上限，超过后轮转为 .1
 
 
 def user_data_dir():
@@ -88,10 +95,18 @@ def _consume_perf_meta():
 
 
 def _perf_write(record):
-    """把一条调用记录追加写入 llm_perf.ndjson（失败静默，不影响主流程）。"""
+    """把一条调用记录追加写入 llm_perf.ndjson（失败静默，不影响主流程）。
+
+    超过 _PERF_MAX_BYTES 时轮转为 llm_perf.ndjson.1（只保留一份历史），避免无限增长。
+    """
     try:
         path = os.path.join(_perf_log_dir(), "llm_perf.ndjson")
         with _PERF_LOCK:
+            try:
+                if os.path.isfile(path) and os.path.getsize(path) > _PERF_MAX_BYTES:
+                    os.replace(path, path + ".1")
+            except OSError:
+                pass
             with open(path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
     except Exception:
@@ -116,6 +131,39 @@ def _get_client(provider):
         )
         _CLIENT_CACHE[cache_key] = client
     return client
+
+
+def _provider_semaphore(provider):
+    """provider 级并发信号量（config: max_concurrency，>0 时生效）；未配置返回 None。"""
+    try:
+        limit = int(provider.get("max_concurrency") or 0)
+    except (TypeError, ValueError):
+        limit = 0
+    if limit <= 0:
+        return None
+    key = (provider.get("base_url"), provider.get("name"), limit)
+    with _SEM_INIT_LOCK:
+        sem = _PROVIDER_SEMS.get(key)
+        if sem is None:
+            sem = threading.BoundedSemaphore(limit)
+            _PROVIDER_SEMS[key] = sem
+    return sem
+
+
+_RETRYABLE_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
+
+
+def _is_retryable_error(exc):
+    """判断异常是否值得重试：超时/连接/限流/服务端 5xx 重试，鉴权/参数错误不重试。"""
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return status in _RETRYABLE_STATUS
+    name = type(exc).__name__.lower()
+    if any(k in name for k in ("timeout", "connection", "ratelimit", "internalserver")):
+        return True
+    if any(k in name for k in ("authentication", "permission", "badrequest", "notfound")):
+        return False
+    return "api" in name
 
 
 SINGLE_SYSTEM_PROMPT = (
@@ -245,14 +293,17 @@ def _repair_truncated_json(raw):
     return truncated
 
 
-def _chat(provider, system, user_content, parse_fn=None):
+def _chat(provider, system, user_content, parse_fn=None, json_mode=False):
     """底层调用：返回 (parsed_or_None, raw_text)。
 
     parse_fn 用于从原始返回中提取结构化数据，默认 parse_json（解析 JSON 对象）。
     若解析失败则 parsed 为 None（调用方自行处理）。
 
+    json_mode: 指定本次调用要求 JSON 输出。仅当 provider 配置了 `json_mode: true`
+    时才会向网关传 response_format={"type": "json_object"}（网关不支持时保持默认关闭）。
+
     自动重试：
-      - 超时/连接错误：按 max_retries 自动重试，间隔递增。
+      - 超时/连接/限流(429)/服务端 5xx：按 max_retries 自动重试，间隔递增。
       - 输出截断（finish_reason=length）：先尝试修复 JSON；修复失败则追加
         "请精简输出"提示后重试，最多重试 max_retries 次。
     """
@@ -265,6 +316,7 @@ def _chat(provider, system, user_content, parse_fn=None):
     last_exc = None
     _t0 = time.time()
     _meta = _consume_perf_meta()
+    sem = _provider_semaphore(provider)
 
     def _perf(status, attempt=None, usage=None, finish=None, error=None, raw_len=0):
         """记录一次调用结果到性能日志（不影响调用语义）。"""
@@ -293,12 +345,19 @@ def _chat(provider, system, user_content, parse_fn=None):
 
     for attempt in range(1, max_retries + 1):
         try:
-            resp = client.chat.completions.create(
+            create_kwargs = dict(
                 model=provider["model"],
                 messages=messages,
                 temperature=provider.get("temperature", 0.0),
                 max_tokens=provider.get("max_tokens", 8000),
             )
+            if json_mode and provider.get("json_mode"):
+                create_kwargs["response_format"] = {"type": "json_object"}
+            if sem is None:
+                resp = client.chat.completions.create(**create_kwargs)
+            else:
+                with sem:
+                    resp = client.chat.completions.create(**create_kwargs)
             choice = resp.choices[0]
             raw = choice.message.content or ""
             finish_reason = getattr(choice, "finish_reason", None)
@@ -371,8 +430,8 @@ def _chat(provider, system, user_content, parse_fn=None):
         except Exception as e:
             last_exc = e
             err_name = type(e).__name__
-            # 超时和连接类错误才重试；其他错误（如鉴权失败）直接抛出
-            is_retryable = any(kw in err_name.lower() for kw in ("timeout", "connection", "api"))
+            # 仅超时/连接/限流/服务端错误重试；鉴权失败、参数错误等直接抛出
+            is_retryable = _is_retryable_error(e)
             if not is_retryable or attempt == max_retries:
                 logger.warning("LLM 调用失败（第 %d/%d 次，%s），不再重试: %s",
                                attempt, max_retries, err_name, e)
@@ -421,11 +480,16 @@ RESOLVE_SYSTEM = (
 )
 
 REVIEW_SYSTEM = (
-    "You are a strict reviewer checking a structured extraction against its schema and the source paper. "
+    "You are a strict reviewer checking a structured extraction for ONE schema module. "
+    "You are given: the module schema, the extracted JSON, the verbatim candidate evidence "
+    "quotes collected from the paper, and optional deterministic validator warnings. "
+    "Verify that each extracted value is supported by the candidate evidence; do NOT invent "
+    "values that the evidence does not support. "
     "Return ONLY a JSON object: {\"verdict\": \"PASS\"|\"FAIL\", \"issues\": [...], "
     "\"fixed_json\": <corrected object or null>, \"evaluation\": \"...\"}. "
-    "Set verdict PASS if the extraction is accurate and schema-conformant; otherwise FAIL and provide "
-    "a corrected object in fixed_json. Keep evaluation concise. "
+    "Set verdict PASS if the extraction is accurate, evidence-supported and schema-conformant; "
+    "otherwise FAIL and provide a corrected object in fixed_json (keep corrected values within "
+    "the evidence). Keep evaluation concise. "
     "Never output ellipsis or placeholders; always return complete valid JSON."
 )
 
@@ -439,7 +503,7 @@ def extract_candidate(provider, module_name, module_schema_text, paper_content):
     ] + paper_content + [
         {"type": "text", "text": "Return only the JSON object {field_name: [verbatim_snippet, ...]}."},
     ]
-    parsed, raw = _chat(provider, CANDIDATE_SYSTEM, user)
+    parsed, raw = _chat(provider, CANDIDATE_SYSTEM, user, json_mode=True)
     if parsed is None:
         raise ValueError(f"Candidate stage produced invalid JSON.\n--- RAW ---\n{raw}")
     return parsed, raw
@@ -458,14 +522,19 @@ def resolve_module(provider, module_name, module_schema_node, candidate, paper_c
     ] + paper_content + [
         {"type": "text", "text": "Return only the structured JSON object for this module."},
     ]
-    parsed, raw = _chat(provider, RESOLVE_SYSTEM, user)
+    parsed, raw = _chat(provider, RESOLVE_SYSTEM, user, json_mode=True)
     if parsed is None:
         raise ValueError(f"Resolve stage produced invalid JSON.\n--- RAW ---\n{raw}")
     return parsed, raw
 
 
-def review_module(provider, module_name, module_schema_node, resolved):
-    """阶段3：审核，返回 (review_dict, raw)；review_dict 含 verdict/issues/fixed_json/evaluation。"""
+def review_module(provider, module_name, module_schema_node, resolved,
+                  candidate=None, warnings=None):
+    """阶段3：审核，返回 (review_dict, raw)；review_dict 含 verdict/issues/fixed_json/evaluation。
+
+    candidate 为该模块 candidate 阶段的逐字证据片段（JSON），warnings 为确定性校验器
+    给出的疑点列表 —— 二者用于让审核基于证据核对事实，而不仅是检查格式。
+    """
     set_perf_meta(stage="review", module=module_name)
     schema_str = json.dumps(module_schema_node, ensure_ascii=False, indent=2)
     resolved_str = json.dumps(resolved, ensure_ascii=False, indent=2)
@@ -473,20 +542,45 @@ def review_module(provider, module_name, module_schema_node, resolved):
         {"type": "text", "text": f'Module: "{module_name}"'},
         {"type": "text", "text": f"Module schema (JSON):\n{schema_str}"},
         {"type": "text", "text": f"Extracted data to review (JSON):\n{resolved_str}"},
-        {"type": "text", "text": "Return only the review JSON object."},
     ]
-    parsed, raw = _chat(provider, REVIEW_SYSTEM, user)
+    if candidate:
+        user.append({
+            "type": "text",
+            "text": "Candidate evidence quotes (verbatim from the paper):\n"
+                    + json.dumps(candidate, ensure_ascii=False, indent=2),
+        })
+    if warnings:
+        user.append({
+            "type": "text",
+            "text": "Deterministic validator warnings (consider them while reviewing):\n"
+                    + "\n".join(f"- {w}" for w in warnings),
+        })
+    user.append({"type": "text", "text": "Return only the review JSON object."})
+    parsed, raw = _chat(provider, REVIEW_SYSTEM, user, json_mode=True)
     if parsed is None:
         raise ValueError(f"Review stage produced invalid JSON.\n--- RAW ---\n{raw}")
     return parsed, raw
 
 
-def apply_review(resolved, review):
-    """根据 review 结果决定最终数据：PASS 用 resolved，FAIL 且有 fixed_json 则用 fixed_json。"""
+def apply_review(resolved, review, module_schema_node=None):
+    """根据 review 结果决定最终数据：PASS 用 resolved，FAIL 且有 fixed_json 则用 fixed_json。
+
+    提供 module_schema_node 时，fixed_json 必须先通过轻量结构校验，否则忽略修正
+    （防止审核输出的坏结构覆盖已经合格的 resolve 结果）。
+    """
     if not isinstance(review, dict):
         return resolved
-    if review.get("verdict", "").upper() == "FAIL" and isinstance(review.get("fixed_json"), (dict, list)):
-        return review["fixed_json"]
+    fixed = review.get("fixed_json")
+    if review.get("verdict", "").upper() == "FAIL" and isinstance(fixed, (dict, list)):
+        if module_schema_node is not None:
+            try:
+                valid = conforms(fixed, module_schema_node)
+            except Exception:
+                valid = False
+            if not valid:
+                logger.warning("review 的 fixed_json 不符合 schema，已忽略该修正（保留 resolve 结果）")
+                return resolved
+        return fixed
     return resolved
 
 
@@ -611,43 +705,238 @@ QA_SYSTEM_PROMPT = (
     "and the final result/performance as the ANSWER. "
     "e.g., Q: 'What SWNTs were produced using CoMoCAT catalytic CVD with CO as carbon source at 750°C?' "
     "→ A: 'Predominantly (6,5) semiconducting SWNTs with ~90% abundance, forming a random network morphology.'\n"
-    "  2. CATALYST → OUTCOME: Summarize how the catalyst design (identity, active species, metal state) "
+    "  2. CATALYST → OUTCOME: Summarize how the catalyst design (identity, active species, metal state, support) "
     "determined the SWNT properties. "
     "e.g., Q: 'How did the bimetallic Co-Mo catalyst design influence the SWNT chirality distribution?'\n"
-    "  3. MECHANISM → UNDERSTANDING: Based on the reaction/growth mechanism discussed in the paper, "
+    "  3. CATALYST → PROPERTY MAPPING (REQUIRED): Ask explicitly WHICH catalyst (identity + active species + "
+    "support) corresponds to WHICH SWNT property, i.e. 'what catalyst gives what chirality / diameter / density'. "
+    "Write one dedicated QA pair for EACH property the paper reports:\n"
+    "     3a. CATALYST → CHIRALITY: which catalyst/hand gives which (n,m) or (semi)conducting species and abundance. "
+    "e.g., Q: 'Which catalyst selectively produces (6,5) semiconducting SWNTs, and at what abundance?' "
+    "→ A: 'CoMoCAT (Co-Mo on SiO2) yields ~90% (6,5) semiconducting SWNTs.'\n"
+    "     3b. CATALYST → DIAMETER: which catalyst/hand gives which SWNT diameter (mean value and range/distribution). "
+    "e.g., Q: 'What SWNT diameter (mean and range) does the Fe/MgO catalyst produce?' "
+    "→ A: 'Mean ~1.1 nm, range 0.8-1.4 nm.'\n"
+    "     3c. CATALYST → DENSITY: which catalyst/hand gives which SWNT density (tubes/µm, areal density or coverage). "
+    "e.g., Q: 'What SWNT density (tubes/µm) is obtained with the Co/Mo catalyst on quartz?' "
+    "→ A: '~30 tubes/µm at 900°C.'\n"
+    "     3d. COMPARISON: if several catalysts (or support/condition variants) are compared, add a QA that contrasts "
+    "them side by side on chirality / diameter / density.\n"
+    "  4. MECHANISM → UNDERSTANDING: Based on the reaction/growth mechanism discussed in the paper, "
     "formulate QA pairs that explain WHY certain conditions lead to certain results. "
     "e.g., Q: 'What is the growth mechanism by which Ru/SiO2 catalysts produce metallic SWNTs?'\n"
-    "  4. CONDITIONS → EFFECT: Summarize how key growth parameters (temperature, gas composition, pressure) "
+    "  5. CONDITIONS → EFFECT: Summarize how key growth parameters (temperature, gas composition, pressure) "
     "affected the synthesis outcome.\n"
-    "  5. OVERALL SUMMARY: One or two QA pairs that summarize the entire paper's approach and main achievement.\n"
+    "  6. OVERALL SUMMARY: One or two QA pairs that summarize the entire paper's approach and main achievement.\n"
     "\nRules:\n"
     "  1. The structured extraction data is your PRIMARY source. Use the paper text only to fill gaps "
     "or provide mechanism details not captured in the structured data.\n"
     "  2. Questions should be self-contained and specific to this paper's approach.\n"
-    "  3. Answers must cite quantitative values (temperature, chirality, abundance, density) when available.\n"
+    "  3. Answers must cite quantitative values (temperature, chirality, abundance, diameter, density) when available.\n"
     "  4. Each answer should include a short 'evidence' quote from the paper; use empty string if none.\n"
-    "  5. Typically 5-12 QA pairs are sufficient. Quality and insight over quantity.\n"
-    "  6. Do NOT ask trivial single-value questions. Each QA should encapsulate a meaningful aspect "
-    "of the paper's methodology and findings.\n"
-    "  7. Every QA pair MUST be grounded in the paper content. Do NOT hallucinate.\n"
-    "  8. Never output ellipsis or placeholders (e.g., \"……\"); output the COMPLETE JSON array "
+    "  5. The catalyst→property mapping pairs of pattern 3 are MANDATORY whenever the paper reports the "
+    "corresponding property (chirality / diameter / density) — do not omit them; skip a property only if the "
+    "paper genuinely does not report it. Add the remaining patterns on top of these.\n"
+    "  6. Typically 6-14 QA pairs in total (including the mandatory mapping pairs). Quality and insight over quantity.\n"
+    "  7. Do NOT ask trivial single-value questions. Each QA should encapsulate a meaningful aspect "
+    "of the paper's methodology and findings. The mapping questions of pattern 3 are the exception: "
+    "they must stay concrete (name the catalyst and the property value).\n"
+    "  8. Every QA pair MUST be grounded in the paper content. Do NOT hallucinate.\n"
+    "  9. Never output ellipsis or placeholders (e.g., \"……\"); output the COMPLETE JSON array "
     "with every QA pair fully written out.\n"
     "\nReturn ONLY a JSON array. Each element MUST have keys: "
     '"id", "category", "question", "answer", "evidence". '
     "id is a sequential string like 'qa_01'. category is one of: "
-    "method_to_result, catalyst_design, growth_mechanism, conditions_effect, overall_summary. "
+    "method_to_result, catalyst_design, catalyst_to_chirality, catalyst_to_diameter, catalyst_to_density, "
+    "growth_mechanism, conditions_effect, overall_summary "
+    "(use catalyst_to_chirality / catalyst_to_diameter / catalyst_to_density for the pattern-3 mapping pairs). "
     "Do not include any text outside the JSON array."
 )
 
 
-def generate_qa_dataset(provider, paper_content, num_pairs=None, extracted_data=None):
+# ---- 催化剂 → 性质（手性/直径/密度）映射 QA 的确定性兜底 ----
+# LLM 偶有遗漏；当结构化抽取结果中确实存在对应字段时，直接由结构化数据生成
+# “什么样的催化剂 → 什么样的手性 / 直径 / 密度”QA，保证覆盖必然存在且不虚构。
+_PROPERTY_QA_SPECS = (
+    {
+        "category": "catalyst_to_chirality",
+        "module": "swnt_property",
+        "fields": ("swnt_chirality",),
+        "keywords": ("chiral",),
+        "label": "SWNT chirality (n,m) / metallicity",
+        "question": (
+            "Which catalyst system (identity, active species, support) and synthesis conditions "
+            "produce the SWNT chirality reported in this paper, and what (n,m) species were obtained?"
+        ),
+    },
+    {
+        "category": "catalyst_to_diameter",
+        "module": "swnt_property",
+        "fields": ("swnt_diameter_nm", "swnt_diameter_range_nm"),
+        "keywords": ("diameter",),
+        "label": "SWNT diameter (mean / range)",
+        "question": (
+            "Which catalyst system (identity, active species, support) and synthesis conditions "
+            "produce the reported SWNT diameter (mean value and range / distribution)?"
+        ),
+    },
+    {
+        "category": "catalyst_to_density",
+        "module": "swnt_property",
+        "fields": ("swnt_density_tubes_per_um",),
+        "keywords": ("density", "tubes/"),
+        "label": "SWNT density (tubes per µm)",
+        "question": (
+            "Which catalyst system (identity, active species, support) and synthesis conditions "
+            "produce the reported SWNT density (tubes per µm)?"
+        ),
+    },
+)
+
+
+def _fmt_field_value(value):
+    """把结构化字段值格式化为短文本（列表用逗号连接），空值返回空串。"""
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        return ", ".join(str(x).strip() for x in value if str(x).strip())
+    text = str(value).strip()
+    return "" if text in ("", "None", "null", "[]") else text
+
+
+def _get_structured_field(extracted_data, module, field):
+    """读取结构化字段：优先从模块内取，兜底从顶层取。"""
+    mod = extracted_data.get(module)
+    if isinstance(mod, dict):
+        v = _fmt_field_value(mod.get(field))
+        if v:
+            return v
+    return _fmt_field_value(extracted_data.get(field))
+
+
+def _catalyst_descriptor(extracted_data):
+    """由结构化数据拼出“催化剂 + 支撑体 + 关键条件”的描述文本。"""
+    cat = extracted_data.get("catalyst_property") or {}
+    sup = extracted_data.get("support_material") or {}
+    syn = extracted_data.get("synthesis_process") or {}
+    parts = []
+    if not isinstance(cat, dict):
+        cat = {}
+    if not isinstance(sup, dict):
+        sup = {}
+    if not isinstance(syn, dict):
+        syn = {}
+    for label, value in (
+        ("catalyst", _fmt_field_value(cat.get("catalyst_identification"))),
+        ("active species", _fmt_field_value(cat.get("active_species"))),
+        ("support", _fmt_field_value(sup.get("name")) or _fmt_field_value(sup.get("substrate_bulk_support"))),
+        ("temperature (°C)", _fmt_field_value(syn.get("reaction_temperature_celsius"))),
+        ("carbon source / gas", _fmt_field_value(syn.get("inlet_gas_component"))),
+        ("synthesis strategy", _fmt_field_value(syn.get("synthesis_strategy"))),
+    ):
+        if value:
+            parts.append(f"{label}: {value}")
+    return "; ".join(parts)
+
+
+def _has_property_qa(items, category, keywords):
+    """判断已有 QA 是否覆盖了该性质映射（按 category 或“性质词 + catalyst”联合命中）。"""
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        if str(it.get("category", "")).strip().lower() == category:
+            return True
+        blob = f"{it.get('question', '')} {it.get('answer', '')}".lower()
+        if "catalyst" in blob and any(k in blob for k in keywords):
+            return True
+    return False
+
+
+def _mapping_qa_from_spec(spec, extracted_data, qa_id):
+    """按 spec 由结构化数据构造一条“催化剂 → 性质”QA；缺字段时返回 None。"""
+    pairs = []
+    for field in spec["fields"]:
+        value = _get_structured_field(extracted_data, spec["module"], field)
+        if value:
+            pairs.append(f"{field}={value}")
+    if not pairs:
+        return None
+    descriptor = _catalyst_descriptor(extracted_data) or \
+        "not specified in the structured extraction (see paper text)"
+    return {
+        "id": qa_id,
+        "category": spec["category"],
+        "question": spec["question"],
+        "answer": (
+            f"Catalyst / conditions — {descriptor}. "
+            f"Reported {spec['label']}: {'; '.join(pairs)}."
+        ),
+        "evidence": f"structured extraction: {'; '.join(pairs)}",
+    }
+
+
+def _augment_property_mapping_qa(items, extracted_data, num_pairs=None):
+    """补齐缺失的“催化剂 → 手性/直径/密度”映射 QA（仅在结构化数据含对应字段时）。"""
+    if not extracted_data or not isinstance(extracted_data, dict):
+        return items
+    out = list(items)
+    for spec in _PROPERTY_QA_SPECS:
+        if num_pairs and len(out) >= num_pairs:
+            break
+        if _has_property_qa(out, spec["category"], spec["keywords"]):
+            continue
+        qa = _mapping_qa_from_spec(spec, extracted_data, f"qa_{len(out) + 1:02d}")
+        if qa:
+            out.append(qa)
+    return out
+
+
+_WS_RE = re.compile(r"\s+")
+_QUOTE_CHARS_RE = re.compile(r"[\"'“”‘’]")
+
+
+def _normalize_for_match(text):
+    """归一化文本用于 grounding 比对：小写、去引号/省略号、压缩空白。"""
+    t = str(text or "").lower()
+    t = t.replace("…", "").replace("...", "")
+    t = _QUOTE_CHARS_RE.sub(" ", t)
+    return _WS_RE.sub(" ", t).strip()
+
+
+def _ground_qa_items(items, paper_text):
+    """用原文文本校验每条 QA 的 evidence 是否真实存在（grounding）。
+
+    结果字段 grounded: True（证据可定位）/ False（证据未在原文找到）/ None（无证据或无原文）。
+    仅做提示标记，不删除 QA，避免误伤（证据可能带省略或跨页拼接）。
+    """
+    norm = _normalize_for_match(paper_text)
+    if not norm:
+        return items
+    for item in items:
+        evidence = _normalize_for_match(item.get("evidence"))
+        if not evidence:
+            item["grounded"] = None
+            continue
+        item["grounded"] = (evidence in norm) or (evidence[:120] in norm)
+    return items
+
+
+def generate_qa_dataset(provider, paper_content, num_pairs=None, extracted_data=None,
+                        paper_text=None):
     """对一篇文献生成碳纳米管合成相关的总结性问答对数据集。
 
     以三阶段流水线抽取的结构化数据为核心基础，生成方法→结果的因果总结 QA 对。
     复用 _chat 底层调用（与三阶段流水线使用同一套 config.yaml provider 配置）。
+
+    催化剂 → 性质映射：提示词强制要求生成“什么样的催化剂对应什么样的手性 / 直径 / 密度”
+    QA（category: catalyst_to_chirality / catalyst_to_diameter / catalyst_to_density）；
+    若 LLM 遗漏而结构化数据中存在对应字段，则由 _augment_property_mapping_qa() 确定性补齐。
+
     extracted_data: 三阶段流水线已抽取的结构化数据（dict），作为生成 QA 的核心基础。
+    paper_text: 论文纯文本（可选）。提供时对每条 QA 的 evidence 做 grounding 校验，
+                结果写入 grounded 字段（True/False/None）。
     返回 (qa_list, raw_text)。qa_list 为字典列表，每项含
-    id/category/question/answer/evidence。
+    id/category/question/answer/evidence/grounded。
     """
     set_perf_meta(stage="qa")
     user = []
@@ -662,7 +951,14 @@ def generate_qa_dataset(provider, paper_content, num_pairs=None, extracted_data=
                 "These are the key findings extracted from the paper via the schema:\n"
                 f"{extracted_str}\n\n"
                 "Generate summary QA pairs BASED ON these structured results. "
-                "Each QA should connect the synthesis method/catalyst/conditions to the SWNT outcomes."
+                "Each QA should connect the synthesis method/catalyst/conditions to the SWNT outcomes.\n"
+                "REQUIRED: include dedicated catalyst→property mapping QA pairs answering "
+                "\"which catalyst gives which chirality / diameter / density\", grounded in the fields "
+                "swnt_chirality, swnt_diameter_nm, swnt_diameter_range_nm and swnt_density_tubes_per_um "
+                "(together with catalyst_property / support_material / synthesis_process), "
+                "whenever the corresponding field is present above.\n"
+                "Pair each 手性/直径/密度 value with its catalyst system explicitly: e.g. "
+                "\"Q: Co-Mo catalyst → what chirality? A: (6,5) semiconducting, ~90% abundance\"."
             ),
         })
 
@@ -675,9 +971,12 @@ def generate_qa_dataset(provider, paper_content, num_pairs=None, extracted_data=
         suffix = f"Generate up to {num_pairs} summary QA pairs. Return only the JSON array."
     user.append({"type": "text", "text": suffix})
 
-    parsed, raw = _chat(provider, QA_SYSTEM_PROMPT, user, parse_fn=parse_json_array)
+    parsed, raw = _chat(provider, QA_SYSTEM_PROMPT, user, parse_fn=parse_json_array,
+                        json_mode=True)
     if parsed is None:
         raise ValueError(f"QA generation produced invalid JSON.\n--- RAW ---\n{raw}")
+    if not isinstance(parsed, list):
+        raise ValueError(f"QA generation expected a JSON array, got {type(parsed).__name__}")
     # 规范化：确保每条记录含必需字段
     norm = []
     for i, item in enumerate(parsed, 1):
@@ -690,4 +989,9 @@ def generate_qa_dataset(provider, paper_content, num_pairs=None, extracted_data=
             "answer": item.get("answer") or "",
             "evidence": item.get("evidence") or "",
         })
+    # 兜底：补齐 LLM 可能遗漏的“催化剂 → 手性/直径/密度”映射 QA（纯结构化数据派生）
+    norm = _augment_property_mapping_qa(norm, extracted_data, num_pairs)
+    # grounding 校验：证据是否能在原文中定位（不删除，仅标记）
+    if paper_text:
+        norm = _ground_qa_items(norm, paper_text)
     return norm, raw

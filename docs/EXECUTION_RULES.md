@@ -35,7 +35,7 @@ python-multipart>=0.0.9
 ### 2.1 安装依赖
 
 ```powershell
-cd "d:\PycharmProjects\SWNT agent demo\agent"
+cd "d:\PycharmProjects\SWNT agent-107\agent"
 pip install -r requirements.txt
 ```
 
@@ -70,7 +70,7 @@ schema_path: ../SWNT_schema.json
 ### 2.4 启动服务
 
 ```powershell
-cd "d:\PycharmProjects\SWNT agent demo\agent"
+cd "d:\PycharmProjects\SWNT agent-107\agent"
 python app.py
 ```
 
@@ -161,6 +161,9 @@ python build_exe.py --desktop        # 桌面版 onefile（原生 Tkinter 界面
 
 **打包要点**：
 
+- **密钥护栏**：`build_exe.py` 会扫描 `config.yaml`，发现真实 `api_key` 时拒绝打包；
+  如需携带当前配置本地自用，追加 `--allow-live-keys`。对外分发请改用
+  `api_key_env` / 脱敏配置。
 - 入口为 `run_exe.py`（非 `app.py`）：负责 frozen 模式下的资源准备、启动 Uvicorn 服务（127.0.0.1:8002，与 `python app.py` 行为一致）、服务就绪后自动打开浏览器
 - 打包内容：全部 Python 依赖 + `static/index.html` + `config.yaml` + `SWNT_schema.json`，所有现有功能（界面/交互/数据处理/全部 API）保持一致
 - `app.py` 及其他现有模块**零修改**：exe 模式下由 `run_exe.py` 把资源放到 `app.py` 期望的路径上
@@ -185,10 +188,19 @@ python build_exe.py --desktop        # 桌面版 onefile（原生 Tkinter 界面
 
 ## 4. 测试规则
 
-### 4.1 当前测试状态
+### 4.1 自动化测试（已建立）
 
-- 项目**未包含自动化测试**（无 `test_*.py`、`pytest`、`unittest` 等测试文件）。
-- 验证方式为手动操作：通过 Web 界面或 API 文档页面（`/docs`）手动提交 PDF 并检查抽取结果。
+- 回归测试位于 `agent/tests/`，使用标准库 `unittest`（无额外依赖）：
+
+```powershell
+cd agent
+python -m unittest discover -s tests -v
+```
+
+- 覆盖范围：JSON 解析/截断修复、重试分类、领域确定性校验（手性/百分比/直径区间）、
+  schema 轻量校验、标题唯一化、假设上下文预算、三阶段流水线端到端（mock LLM，
+  不访问网络）、FastAPI 端点冒烟（TestClient + SWNT_CONFIG 临时配置）。
+- 修改 `pipeline` / `llm_client` / `validators` / API 层后必须先跑通测试再提交。
 
 ### 4.2 手动验证流程
 

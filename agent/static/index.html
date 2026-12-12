@@ -250,7 +250,7 @@ function updateHint() {
 function setStatus(msg, cls) {
   const s = document.getElementById('status');
   s.className = cls || '';
-  s.innerHTML = msg;
+  s.textContent = msg;
 }
 
 async function extractByPath() {
@@ -379,7 +379,7 @@ function buildBody(extra) {
 async function runExtract(url, body, isJson, fileName) {
   const btnP = document.getElementById('btnPath'), btnU = document.getElementById('btnUpload');
   btnP.disabled = btnU.disabled = true;
-  setStatus('<span class="spinner"></span>抽取中…可能需要数十秒到数分钟，请勿离开', '');
+  setStatus('抽取中…可能需要数十秒到数分钟，请勿离开', '');
   try {
     const r = await fetch(url, {
       method: 'POST',
@@ -474,7 +474,7 @@ let batchAbort = null;
 function setBatchStatus(msg, cls) {
   const s = document.getElementById('batchStatus');
   s.className = cls || '';
-  s.innerHTML = msg;
+  s.textContent = msg;
 }
 
 async function runBatch() {
@@ -496,7 +496,7 @@ async function runBatch() {
   document.getElementById('batchProgress').style.display = '';
   document.getElementById('batchList').innerHTML = '';
   document.getElementById('batchBar').style.width = '0%';
-  setBatchStatus('<span class="spinner"></span>准备中…', '');
+  setBatchStatus('准备中…', '');
 
   batchAbort = new AbortController();
   try {
@@ -545,22 +545,27 @@ async function readBatchStream(body) {
           document.getElementById('batchCounter').textContent = `0 / ${total}`;
           document.getElementById('batchSummary').textContent =
             `输出目录：${rec.output_dir}（每篇一个文件夹）`;
-          setBatchStatus(`<span class="spinner"></span>处理中… 共 ${total} 个 PDF（三阶段流水线）`, '');
+          setBatchStatus(`处理中… 共 ${total} 个 PDF（三阶段流水线）`, '');
         } else if (rec.type === 'pdf_start') {
           rows[rec.index] = addBatchRow(rec);
         } else if (rec.type === 'stage') {
           updateBatchStage(rows[rec.index], rec);
+        } else if (rec.type === 'validation') {
+          updateBatchValidation(rows[rec.index], rec);
         } else if (rec.type === 'qa_error') {
           updateBatchQAError(rows[rec.index], rec);
         } else if (rec.type === 'pdf_done') {
-          done = rec.index;
-          if (rec.status === 'ok') ok++; else fail++;
+          done++;
+          if (rec.status === 'ok') ok++;
+          else if (rec.status === 'skipped') { /* 跳过不计入失败 */ }
+          else fail++;
           finishBatchRow(rows[rec.index], rec);
           document.getElementById('batchCounter').textContent = `${done} / ${total}`;
           document.getElementById('batchBar').style.width = (total ? (done / total * 100) : 0) + '%';
         } else if (rec.type === 'done') {
           document.getElementById('batchBar').style.width = '100%';
-          setBatchStatus(`完成 ✓ 成功 ${rec.ok}，失败 ${rec.fail}`, 'ok');
+          const skipped = rec.skipped ? `，跳过 ${rec.skipped}` : '';
+          setBatchStatus(`完成 ✓ 成功 ${rec.ok}${skipped}，失败 ${rec.fail}`, 'ok');
         }
       }
     }
@@ -605,6 +610,14 @@ function updateBatchQAError(row, rec) {
   det.textContent = `QA 生成失败：${rec.error || '未知错误'}（结构化抽取不受影响）`;
 }
 
+function updateBatchValidation(row, rec) {
+  if (!row) return;
+  const det = row.children[1];
+  det.style.color = '#b45309';
+  const list = (rec.warnings || []).join('；');
+  det.textContent = `校验提醒（${rec.module || ''}）：${list}`;
+}
+
 function finishBatchRow(row, rec) {
   if (!row) return;
   const top = row.children[0];
@@ -617,6 +630,13 @@ function finishBatchRow(row, rec) {
     const cat = rec.morphology_category ? ` · 形貌分类：${rec.morphology_category}` : '';
     const qa = rec.qa_count ? ` · QA：${rec.qa_count} 条` : '';
     det.textContent = '文件夹：' + rec.folder + cat + qa;
+  } else if (rec.status === 'skipped') {
+    tag.style.color = '#94a3b8';
+    tag.textContent = '↷';
+    det.style.color = '#94a3b8';
+    det.textContent = rec.reason === 'legacy'
+      ? '已跳过（旧版产物，无 manifest）'
+      : '已跳过（已完成，指纹一致）';
   } else {
     tag.style.color = '#dc2626';
     tag.textContent = '✗';

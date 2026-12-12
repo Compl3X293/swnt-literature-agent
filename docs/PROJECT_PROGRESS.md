@@ -15,7 +15,7 @@
 | 单次整篇抽取 | ✅ 已完成 | `call_llm()` 一次性抽取全部字段（向后兼容模式） |
 | 三阶段流水线 | ✅ 已完成 | candidate → resolve → review，按模块逐个处理 |
 | 批量处理 | ✅ 已完成 | 遍历文件夹，NDJSON 流式推送进度 |
-| QA 数据集生成 | ✅ 已完成 | 基于结构化结果生成总结性问答对 |
+| QA 数据集生成 | ✅ 已完成 | 基于结构化结果生成总结性问答对，含"催化剂 → 手性/直径/密度"映射问答（LLM 遗漏时确定性兜底） |
 | 实验假设 Agent | ✅ 已完成 | 基于结构化数据 + QA 对，提出 5 个假设 → 筛选 2 个 → 迭代优化 |
 | RAG 检索模块 | ✅ 已完成 | 结构化数据 + QA 对构建 BM25 知识库，支持独立检索与假设 Agent 增强 |
 | exe 打包发布 | ✅ 已完成 | PyInstaller 打包为独立 exe（~31 MB），双击即用、免装 Python，功能完全一致 |
@@ -77,14 +77,24 @@
 - **QA 数据集生成（附加阶段）**：✅ 已实现
   - 在三阶段流水线完成后追加执行
   - 以结构化抽取结果为核心基础，论文全文为补充上下文
-  - 生成 5-12 条问答对，含 id/category/question/answer/evidence
+  - 生成 6-14 条问答对，含 id/category/question/answer/evidence
+  - **催化剂 → 性质映射（本模块重点）**：
+    - 提示词新增强制模式 3：为论文报告的每种性质单独生成一条"什么样的催化剂 → 什么样的"问答
+      - `catalyst_to_chirality`：哪个催化剂/支撑体/条带兑现出哪些 (n,m) 或半导体/金属型及丰度
+      - `catalyst_to_diameter`：哪个催化剂对应什么直径（均值 + 范围/分布）
+      - `catalyst_to_density`：哪个催化剂对应什么密度（tubes/µm）
+      - 多催化剂对比时额外生成一条并排对比问答
+    - **确定性兜底**：若 LLM 遗漏而结构化数据中存在 `swnt_chirality` / `swnt_diameter_nm` /
+      `swnt_diameter_range_nm` / `swnt_density_tubes_per_um`，则由 `_augment_property_mapping_qa()`
+      直接由结构化字段生成映射问答（数值全部来自抽取结果，不虚构），并遵守 `num_pairs` 上限
+    - 已覆盖时不重复添加（按 category 或"性质关键词 + catalyst"联合判定）
   - QA 生成失败不影响抽取结果（捕获异常并推送 `qa_error` 事件）
 
 ### 2.3 LLM 客户端（`llm_client.py`）
 
 - **单次抽取模式**：✅ `call_llm()` — 一次性整篇抽取
 - **三阶段函数**：✅ `extract_candidate()` / `resolve_module()` / `review_module()` / `apply_review()`
-- **QA 生成**：✅ `generate_qa_dataset()` — 生成总结性问答对
+- **QA 生成**：✅ `generate_qa_dataset()` — 生成总结性问答对（含催化剂→手性/直径/密度映射与确定性兜底）
 - **JSON 解析**：✅ `parse_json()` / `parse_json_array()` — 兼容 markdown 代码块与前后多余文本
 - **截断修复**：✅ `_repair_truncated_json()` — 逐字符扫描+补齐括号
 - **重试机制**：✅ 超时/连接错误指数退避；截断时追加精简提示重试
@@ -292,13 +302,40 @@
 
 ## 4. 当前限制与已知问题
 
-1. **无自动化测试**：项目未包含单元测试或集成测试
-2. **无 Git 版本控制**：项目未初始化 Git 仓库
-3. **API 密钥明文存储**：`config.yaml` 中 API 密钥为明文
-4. **无鉴权机制**：所有 API 端点无认证，仅适合本机使用
-5. **无并发处理**：批量处理为串行执行，单篇失败后继续下一篇，但无并行加速
+1. **自动化测试**：已有 unittest 回归集（`agent/tests/`），覆盖核心解析/校验/流水线（mock）/API 冒烟；尚无覆盖真实 LLM 的集成测试
+2. **Git 版本控制**：已初始化并配置 `.gitignore`（密钥/环境/打包产物/大体量语料均被忽略）
+3. **API 密钥**：`config.yaml` 已被忽略；支持 `api_key_env` 与构建护栏。工作区与 dist 历史产物中的旧密钥建议轮换
+4. **无鉴权机制**：所有 API 端点无认证，仅适合本机使用（默认绑定 127.0.0.1）；上传已有大小上限
+5. **并发**：单篇内模块并发默认开启；跨论文并发通过 `batch_paper_workers` 配置（默认 1 = 串行）
 6. **端口硬编码**：默认端口 8002 硬编码在 `app.py` 中
-7. **无日志文件**：日志仅输出到控制台，未配置文件日志
+7. **日志**：LLM 调用性能日志写入 `llm_perf.ndjson`（无轮转）；每篇输出目录新增 `_manifest.json` 运行清单
 8. **前端无错误重试**：前端 fetch 请求失败后不会自动重试
-9. **形貌分类为关键词匹配**：`_morphology_category()` 使用简单关键词匹配，可能漏判非标准表述
+9. **形貌分类**：关键词匹配已排除 "catalyst powder" 等误判语境，仍建议结合人工抽检
 10. **`other work example` 中 schema 文件名为 `schema.final.json`**：与主项目 `SWNT_schema.json` 不同，需手动切换 `config.yaml` 中的 `schema_path`
+
+---
+
+## 5. 2026-12 工程加固（本轮改动）
+
+- **抽取正确性**
+  - review 阶段注入 candidate 逐字证据 + 确定性校验 warnings，从"只查格式"变为"可核对事实"
+  - `apply_review` 对 `fixed_json` 先做 schema 轻量校验，不合法则保留 resolve 结果
+  - 新增 `validators.py`：手性金属性 `(n-m)%3` 规则自动修正、百分比范围告警、直径区间升序
+  - QA 新增 evidence grounding 标记（`grounded` 字段，基于原文比对）
+- **数据完整性**
+  - 所有结果文件改为原子写（`io_utils.write_text_atomic`），中断不产生截断 JSON
+  - 每篇输出 `_manifest.json`（schema 哈希 / 各阶段模型 / PDF 指纹 / 校验告警）
+  - 断点续传改为指纹判定：schema 或模型变化后自动重跑；Web 与桌面行为一致
+  - 递归批量同名 PDF 自动追加路径哈希，输出目录不再互相覆盖；分类归档 PDF 副本按唯一标题命名
+- **稳定性与性能**
+  - 重试扩展至 429 / 5xx（保留超时/连接重试）；provider 支持 `max_concurrency` 限流
+  - 批量跨论文并发（`batch_paper_workers`，Web NDJSON 流与桌面版均支持）
+  - 假设 Agent 文献上下文增加字符预算（默认 12 万字符），超限截断并注明
+  - 支持 provider `json_mode`（网关兼容时启用 `response_format=json_object`）
+  - 抽取类请求 temperature 统一为 0.0
+- **安全与工程**
+  - 上传接口分块落盘 + `upload_max_mb` 上限（默认 200MB）
+  - `build_exe.py` 密钥护栏（`--allow-live-keys` 才允许携带真实 Key 打包）
+  - `SWNT_CONFIG` 环境变量在源码模式同样生效；配置解析统一到 `runtime_config.py`
+  - Web 前端状态栏改为 `textContent`（消除 HTML 注入面）；批量进度/跳过/校验提醒展示
+  - 新增 `agent/tests/`（27 个用例）并修复 README、文档过期信息

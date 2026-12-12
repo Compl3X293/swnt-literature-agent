@@ -39,6 +39,39 @@ EXCLUDES = [
 # 桌面版额外排除：原生界面不需要 Web 服务栈与 uvicorn
 DESKTOP_EXTRA_EXCLUDES = ["fastapi", "uvicorn", "starlette", "python_multipart"]
 
+# 视为“非真实密钥”的占位值（允许打包）
+_PLACEHOLDER_KEYS = {"", "ollama", "your_api_key_here", "${swnt_api_key}"}
+
+
+def _live_api_keys():
+    """扫描待打包的 config.yaml，返回包含真实 API Key 的位置列表。
+
+    防止把开发机上的真实密钥随 exe 分发给他人（见 docs/EXECUTION_RULES.md）。
+    仅检查 api_key 字段；api_key_env / ${VAR} 占位符视为安全。
+    """
+    cfg_path = AGENT_DIR / "config.yaml"
+    try:
+        import yaml
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+    except Exception:
+        return []
+    hits = []
+
+    def scan(node, label):
+        if not isinstance(node, dict):
+            return
+        key = node.get("api_key")
+        if isinstance(key, str):
+            value = key.strip()
+            if value and "${" not in value and value.lower() not in _PLACEHOLDER_KEYS:
+                hits.append(label)
+
+    for i, provider in enumerate(cfg.get("llm_providers") or [], 1):
+        scan(provider, f"llm_providers[{i}]({provider.get('name') or 'unnamed'})")
+    scan(cfg.get("ocr"), "ocr")
+    return hits
+
 
 def _ensure_pyinstaller():
     """确保 PyInstaller 可用，缺失时自动安装。"""
@@ -51,7 +84,16 @@ def _ensure_pyinstaller():
     subprocess.check_call([sys.executable, "-m", "pip", "install", "pyinstaller>=6.0"])
 
 
-def build(mode="onefile", noconsole=False, desktop=False):
+def build(mode="onefile", noconsole=False, desktop=False, allow_live_keys=False):
+    live = _live_api_keys()
+    if live and not allow_live_keys:
+        print("[拒绝打包] config.yaml 中存在真实 API Key：")
+        for item in live:
+            print(f"  - {item}")
+        print("对外分发 exe 会泄露密钥。请先改为环境变量方式（api_key_env: SWNT_API_KEY）")
+        print("或清空 api_key；确需用当前配置打包本地自用，请追加 --allow-live-keys。")
+        sys.exit(1)
+
     _ensure_pyinstaller()
     import PyInstaller.__main__
 
@@ -119,6 +161,7 @@ if __name__ == "__main__":
     cli_mode = "onefile"
     cli_noconsole = False
     cli_desktop = False
+    cli_allow_live_keys = False
     for arg in sys.argv[1:]:
         if arg == "--mode":
             continue
@@ -128,6 +171,9 @@ if __name__ == "__main__":
             cli_noconsole = True
         elif arg == "--desktop":
             cli_desktop = True
+        elif arg == "--allow-live-keys":
+            cli_allow_live_keys = True
         elif arg in ("onefile", "--mode=onefile"):
             cli_mode = "onefile"
-    build(mode=cli_mode, noconsole=cli_noconsole, desktop=cli_desktop)
+    build(mode=cli_mode, noconsole=cli_noconsole, desktop=cli_desktop,
+          allow_live_keys=cli_allow_live_keys)

@@ -22,6 +22,7 @@ import glob
 import json
 import os
 
+from io_utils import write_text_atomic
 from llm_client import _chat, parse_json, parse_json_array, set_perf_meta
 from rag_retriever import build_rag_context, format_rag_results
 
@@ -30,10 +31,12 @@ DEFAULT_NUM_HYPOTHESES = 5
 DEFAULT_TOP_K = 2
 DEFAULT_REFINE_ROUNDS = 2
 
+# 文献上下文默认字符预算（≈ tokens × 4），避免论文库增大后提示词超窗
+DEFAULT_CONTEXT_CHAR_BUDGET = 120_000
+
 
 def _write(path, text):
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(text)
+    write_text_atomic(path, text)
 
 
 # ===================== 文献上下文构建 =====================
@@ -83,10 +86,12 @@ def collect_literature(literature_dir, recursive=False):
     return extract_files, qa_files
 
 
-def build_literature_context(extracts, qa_sets, max_papers=20):
+def build_literature_context(extracts, qa_sets, max_papers=20,
+                             max_chars=DEFAULT_CONTEXT_CHAR_BUDGET):
     """把结构化抽取结果与 QA 问答对拼装为供假设生成的文献上下文 content 列表。
 
-    max_papers 限制纳入的结构化抽取结果数量，避免超出上下文窗口。
+    max_papers 限制纳入的结构化抽取结果数量；max_chars 为总字符预算
+    （≈ tokens × 4），超出后停止纳入后续论文并注明省略数量，避免提示词超窗。
     """
     content = []
     content.append({
@@ -99,30 +104,51 @@ def build_literature_context(extracts, qa_sets, max_papers=20):
         ),
     })
 
+    used_chars = 0
+    included = 0
+    omitted = 0
+
     # (A) 结构化抽取结果
     for i, item in enumerate(extracts[:max_papers], 1):
         data_str = json.dumps(item["data"], ensure_ascii=False, indent=2)
-        content.append({
-            "type": "text",
-            "text": f"[Paper {i}] {item['source']} — structured extraction:\n{data_str}\n",
-        })
+        block = f"[Paper {i}] {item['source']} — structured extraction:\n{data_str}\n"
+        if max_chars and used_chars + len(block) > max_chars and included > 0:
+            omitted += max(0, min(len(extracts), max_papers) - i + 1)
+            break
+        used_chars += len(block)
+        included += 1
+        content.append({"type": "text", "text": block})
 
     # (B) QA 问答对（方法→结果因果叙事）
     if qa_sets:
         qa_lines = []
         for j, item in enumerate(qa_sets[:max_papers], 1):
-            qa_lines.append(f"[Paper {j}] {item['source']} — QA pairs:")
+            block_lines = [f"[Paper {j}] {item['source']} — QA pairs:"]
             for qa in item["pairs"]:
                 if not isinstance(qa, dict):
                     continue
                 q = str(qa.get("question", "")).strip()
                 a = str(qa.get("answer", "")).strip()
                 if q or a:
-                    qa_lines.append(f"  Q: {q}\n  A: {a}")
-            qa_lines.append("")
+                    block_lines.append(f"  Q: {q}\n  A: {a}")
+            block_lines.append("")
+            block = "\n".join(block_lines)
+            if max_chars and used_chars + len(block) > max_chars and qa_lines:
+                omitted += 1
+                break
+            used_chars += len(block)
+            qa_lines.append(block)
+        if qa_lines:
+            content.append({
+                "type": "text",
+                "text": "--- QA-PAIR SUMMARIES (cause-effect narratives) ---\n" + "\n".join(qa_lines),
+            })
+
+    if omitted:
         content.append({
             "type": "text",
-            "text": "--- QA-PAIR SUMMARIES (cause-effect narratives) ---\n" + "\n".join(qa_lines),
+            "text": (f"({omitted} more papers omitted to fit the context budget; "
+                     "rely on the included evidence and note any inference.)"),
         })
 
     if not extracts and not qa_sets:
@@ -211,9 +237,12 @@ def propose_hypotheses(provider, literature_context, num_hypotheses=DEFAULT_NUM_
             "optimization, chirality control, scalability...). Return only the JSON array."
         ),
     }]
-    parsed, raw = _chat(provider, PROPOSE_SYSTEM, user, parse_fn=parse_json_array)
+    parsed, raw = _chat(provider, PROPOSE_SYSTEM, user, parse_fn=parse_json_array,
+                        json_mode=True)
     if parsed is None:
         raise ValueError(f"Hypothesis proposal produced invalid JSON.\n--- RAW ---\n{raw}")
+    if not isinstance(parsed, list):
+        raise ValueError(f"Hypothesis proposal expected a JSON array, got {type(parsed).__name__}")
     return [_normalize_hypothesis(h, i) for i, h in enumerate(parsed, 1)], raw
 
 
@@ -281,9 +310,11 @@ def select_top_hypotheses(provider, hypotheses, literature_context, top_k=DEFAUL
         "type": "text",
         "text": f"Evaluate all hypotheses and select the TOP {top_k}. Return only the JSON object.",
     })
-    parsed, raw = _chat(provider, SELECT_SYSTEM, user, parse_fn=parse_json)
+    parsed, raw = _chat(provider, SELECT_SYSTEM, user, parse_fn=parse_json, json_mode=True)
     if parsed is None:
         raise ValueError(f"Hypothesis selection produced invalid JSON.\n--- RAW ---\n{raw}")
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Hypothesis selection expected a JSON object, got {type(parsed).__name__}")
 
     # 规范化：selected 项回填完整假设内容
     hyp_map = {h["id"]: h for h in hypotheses}
@@ -376,9 +407,13 @@ def refine_hypotheses(provider, hypotheses, literature_context, round_idx=1,
             "Return only the JSON array."
         ),
     })
-    parsed, raw = _chat(provider, REFINE_SYSTEM, user, parse_fn=parse_json_array)
+    parsed, raw = _chat(provider, REFINE_SYSTEM, user, parse_fn=parse_json_array,
+                        json_mode=True)
     if parsed is None:
         raise ValueError(f"Hypothesis refinement (round {round_idx}) produced invalid JSON.\n--- RAW ---\n{raw}")
+    if not isinstance(parsed, list):
+        raise ValueError(f"Hypothesis refinement (round {round_idx}) expected a JSON array, "
+                         f"got {type(parsed).__name__}")
     refined = [_normalize_refined(h, i) for i, h in enumerate(parsed, 1)]
     return refined, raw
 

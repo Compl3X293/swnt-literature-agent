@@ -2,38 +2,45 @@
 
 启动： python app.py  （或 uvicorn app:app --reload）
 打开： http://127.0.0.1:8002     接口文档： http://127.0.0.1:8002/docs
+配置： SWNT_CONFIG 环境变量可指向外部 config.yaml（默认 agent/config.yaml）
 """
 import glob
 import json
 import os
+import queue
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Iterator, Optional
 
-import yaml
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 
+import runtime_config
 from hypothesis_agent import (
     build_literature_context,
     collect_literature,
     load_literature_files,
     run_hypothesis_agent,
 )
+from io_utils import write_json_atomic
 from llm_client import _build_paper_content, call_llm, generate_qa_dataset
 from pdf_extractor import extract_text, render_page_images
-from pipeline import run_pipeline
+from pipeline import (
+    assign_unique_titles,
+    build_fingerprint,
+    paper_status,
+    run_pipeline,
+)
 from rag_retriever import RagIndex, build_rag_index, build_rag_index_from_dir
 from schema_loader import describe_schema, load_schema
 
 BASE_DIR = Path(__file__).resolve().parent
-CONFIG_PATH = BASE_DIR / "config.yaml"
+CONFIG, CONFIG_PATH = runtime_config.load_app_config()
 
-with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-    CONFIG = yaml.safe_load(f)
-
-SCHEMA_PATH = (BASE_DIR / CONFIG.get("schema_path", "../SWNT_schema.json")).resolve()
+SCHEMA_PATH = runtime_config.schema_path(CONFIG, CONFIG_PATH.parent)
 SCHEMA = load_schema(SCHEMA_PATH)
 SCHEMA_TEXT = describe_schema(SCHEMA, is_root=True)
 assert SCHEMA_TEXT.strip(), "SCHEMA_TEXT is empty: schema was not converted into a prompt. Check schema_loader / schema_path."
@@ -54,6 +61,7 @@ class BatchRequest(BaseModel):
     output_dir: Optional[str] = None
     recursive: bool = False
     generate_qa: Optional[bool] = None
+    resume: bool = True  # 跳过已完成且指纹一致（manifest）的文献
 
 
 class PipelineRequest(BaseModel):
@@ -120,6 +128,28 @@ def _extract_one(provider, pdf_path, max_pages=None):
     return call_llm(provider, SCHEMA_TEXT, pages_text=pages)
 
 
+_UPLOAD_CHUNK = 1024 * 1024
+
+
+async def _save_upload_limited(file: UploadFile, tmp_path: str):
+    """分块写出上传文件并强制大小上限（防止一次性读入内存 / 超大文件）。"""
+    max_bytes = runtime_config.upload_max_mb(CONFIG) * 1024 * 1024
+    total = 0
+    with open(tmp_path, "wb") as out:
+        while True:
+            chunk = await file.read(_UPLOAD_CHUNK)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"上传文件超过大小限制（{max_bytes // (1024 * 1024)} MB），"
+                           "可在 config.yaml 调整 upload_max_mb。",
+                )
+            out.write(chunk)
+
+
 @app.get("/", response_class=HTMLResponse)
 def index():
     return FileResponse(
@@ -169,9 +199,9 @@ async def extract_upload(
     provider_cfg = _select_provider(provider)
     suffix = Path(file.filename or "upload.pdf").suffix or ".pdf"
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+    tmp.close()
     try:
-        tmp.write(await file.read())
-        tmp.close()
+        await _save_upload_limited(file, tmp.name)
         result, raw = _extract_one(provider_cfg, tmp.name, max_pages=max_pages)
         return {"result": result, "provider": provider_cfg["name"], "pdf_path": file.filename, "raw": raw}
     except HTTPException:
@@ -232,7 +262,9 @@ def extract_pipeline(req: PipelineRequest):
 def extract_batch(req: BatchRequest):
     """遍历指定文件夹内所有 PDF，逐个跑三阶段流水线，按"每篇一个文件夹"保存。
 
-    返回 NDJSON 流：start / pdf_start / stage / pdf_done / done。
+    返回 NDJSON 流：start / pdf_start / stage / validation / pdf_done / done。
+    - resume=True 时用 manifest 指纹跳过已完成且 schema/模型未变化的文献；
+    - batch_paper_workers > 1（config.yaml）时跨论文并发处理。
     单个 PDF 失败不影响后续；错误信息写入该行 error 字段。
     """
     folder = req.folder_path.strip().strip('"').strip("'")
@@ -245,6 +277,8 @@ def extract_batch(req: BatchRequest):
     module_workers = _module_workers()
     schedule = _pipeline_schedule()
     ocr_cfg = _ocr_config()
+    paper_workers = runtime_config.batch_paper_workers(CONFIG)
+    resume = bool(req.resume)
 
     output_dir = req.output_dir.strip().strip('"').strip("'") if req.output_dir else folder
     if not os.path.isdir(output_dir):
@@ -259,60 +293,142 @@ def extract_batch(req: BatchRequest):
         raise HTTPException(status_code=400, detail=f"No PDF files found in: {folder}")
 
     total = len(pdfs)
+    titles = assign_unique_titles(pdfs)
+    fingerprint = build_fingerprint(SCHEMA, provider, stage_map, gen_qa)
 
     def stream() -> Iterator[bytes]:
-        yield (json.dumps(
-            {"type": "start", "total": total, "folder": folder,
-             "output_dir": os.path.abspath(output_dir), "provider": provider["name"]},
-            ensure_ascii=False,
-        ) + "\n").encode("utf-8")
+        def emit(record):
+            return (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
 
-        ok = 0
-        fail = 0
-        for i, pdf in enumerate(pdfs, 1):
-            name = os.path.basename(pdf)
-            yield (json.dumps({"type": "pdf_start", "index": i, "total": total, "name": name, "pdf_path": pdf}, ensure_ascii=False) + "\n").encode("utf-8")
+        yield emit({"type": "start", "total": total, "folder": folder,
+                    "output_dir": os.path.abspath(output_dir), "provider": provider["name"],
+                    "resume": resume, "paper_workers": paper_workers})
+
+        counters = {"ok": 0, "fail": 0, "skipped": 0}
+        event_queue = queue.Queue()
+        cancel = threading.Event()
+
+        def run_one(index, pdf_path):
+            title = titles[pdf_path]
             try:
+                if resume:
+                    done, reason = paper_status(output_dir, title, fingerprint,
+                                                require_qa=gen_qa)
+                    if done:
+                        event_queue.put((index, pdf_path, {"event": "__skip__", "reason": reason}))
+                        return
+                event_queue.put((index, pdf_path, {"event": "__begin__"}))
                 done_ev = None
-                for ev in run_pipeline(provider, pdf, SCHEMA, output_dir,
+                for ev in run_pipeline(provider, pdf_path, SCHEMA, output_dir,
                                        max_pages=req.max_pages, generate_qa=gen_qa,
                                        stage_providers=stage_map,
                                        max_module_workers=module_workers,
-                                       schedule=schedule,
-                                       ocr_cfg=ocr_cfg):
-                    if ev["event"] == "stage":
-                        yield (json.dumps({"type": "stage", "index": i, "module": ev["module"], "stage": ev["stage"]}, ensure_ascii=False) + "\n").encode("utf-8")
-                    elif ev["event"] == "ocr_error":
-                        yield (json.dumps({"type": "ocr_error", "index": i, "name": name, "error": ev.get("error", "")}, ensure_ascii=False) + "\n").encode("utf-8")
-                    elif ev["event"] == "qa_error":
-                        yield (json.dumps({"type": "qa_error", "index": i, "name": name, "error": ev.get("error", "")}, ensure_ascii=False) + "\n").encode("utf-8")
-                    elif ev["event"] == "done":
+                                       schedule=schedule, ocr_cfg=ocr_cfg, title=title):
+                    if cancel.is_set():
+                        break
+                    event_queue.put((index, pdf_path, ev))
+                    if ev["event"] == "done":
                         done_ev = ev
-                ok += 1
-                qa_count = len(done_ev.get("qa_pairs") or []) if done_ev else 0
-                yield (json.dumps({"type": "pdf_done", "index": i, "total": total, "name": name,
-                                   "status": "ok", "folder": done_ev["folder"],
-                                   "extract_file": done_ev["extract_file"],
-                                   "morphology_category": done_ev.get("morphology_category"),
-                                   "classify_dir": done_ev.get("classify_dir"),
-                                   "qa_file": done_ev.get("qa_file"),
-                                   "qa_count": qa_count}, ensure_ascii=False) + "\n").encode("utf-8")
+                event_queue.put((index, pdf_path, {"event": "__end__", "done": done_ev}))
             except Exception as e:
-                fail += 1
-                yield (json.dumps({"type": "pdf_done", "index": i, "total": total, "name": name,
-                                   "status": "error", "error": str(e)}, ensure_ascii=False) + "\n").encode("utf-8")
+                event_queue.put((index, pdf_path, {"event": "__end__", "done": None, "error": str(e)}))
 
-        yield (json.dumps(
-            {"type": "done", "total": total, "ok": ok, "fail": fail},
-            ensure_ascii=False,
-        ) + "\n").encode("utf-8")
+        pool = ThreadPoolExecutor(max_workers=paper_workers)
+        try:
+            for index, pdf_path in enumerate(pdfs, 1):
+                pool.submit(run_one, index, pdf_path)
+            pending = total
+            while pending > 0:
+                index, pdf_path, ev = event_queue.get()
+                etype = ev.get("event")
+                name = os.path.basename(pdf_path)
+                if etype == "__begin__":
+                    yield emit({"type": "pdf_start", "index": index, "total": total,
+                                "name": name, "pdf_path": pdf_path})
+                elif etype == "__skip__":
+                    pending -= 1
+                    counters["skipped"] += 1
+                    yield emit({"type": "pdf_done", "index": index, "total": total,
+                                "name": name, "status": "skipped",
+                                "reason": ev.get("reason", "")})
+                elif etype == "__end__":
+                    pending -= 1
+                    done_ev = ev.get("done")
+                    if done_ev:
+                        counters["ok"] += 1
+                        qa_count = len(done_ev.get("qa_pairs") or [])
+                        yield emit({"type": "pdf_done", "index": index, "total": total,
+                                    "name": name, "status": "ok",
+                                    "folder": done_ev["folder"],
+                                    "extract_file": done_ev["extract_file"],
+                                    "morphology_category": done_ev.get("morphology_category"),
+                                    "classify_dir": done_ev.get("classify_dir"),
+                                    "qa_file": done_ev.get("qa_file"),
+                                    "qa_count": qa_count})
+                    else:
+                        counters["fail"] += 1
+                        yield emit({"type": "pdf_done", "index": index, "total": total,
+                                    "name": name, "status": "error",
+                                    "error": ev.get("error", "unknown error")})
+                elif etype == "stage":
+                    yield emit({"type": "stage", "index": index,
+                                "module": ev["module"], "stage": ev["stage"]})
+                elif etype == "validate":
+                    yield emit({"type": "validation", "index": index,
+                                "module": ev.get("module"),
+                                "warnings": ev.get("warnings") or []})
+                elif etype in ("ocr_error", "qa_error"):
+                    yield emit({"type": etype, "index": index, "name": name,
+                                "error": ev.get("error", "")})
+        finally:
+            cancel.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+
+        yield emit({"type": "done", "total": total, "ok": counters["ok"],
+                    "fail": counters["fail"], "skipped": counters["skipped"]})
 
     return StreamingResponse(stream(), media_type="application/x-ndjson")
+
+
+def _find_sibling_extract(pdf_path):
+    """查找与 PDF 同名的已抽取结构化结果文件（批量流水线的产物）。
+
+    仅按同名规则匹配（<stem>_extract.json），避免误用其它文献的数据。
+    找不到返回 None。
+    """
+    stem = os.path.splitext(os.path.basename(pdf_path))[0]
+    base = os.path.dirname(os.path.abspath(pdf_path))
+    direct = os.path.join(base, f"{stem}_extract.json")
+    if os.path.isfile(direct):
+        return direct
+    for root, dirs, files in os.walk(base):
+        if root[len(base):].count(os.sep) >= 2:
+            dirs[:] = []  # 限制深度，避免在大目录树上长时间遍历
+        if f"{stem}_extract.json" in files:
+            return os.path.join(root, f"{stem}_extract.json")
+    return None
+
+
+def _load_sibling_extract(pdf_path):
+    """返回 (extracted_data, path)：复用同名结构化抽取结果；无则 (None, None)。"""
+    path = _find_sibling_extract(pdf_path)
+    if not path:
+        return None, None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return (data if isinstance(data, dict) and data else None), path
+    except Exception:
+        return None, None
 
 
 @app.post("/api/generate_qa")
 def generate_qa(req: QARequest):
     """对单个 PDF 生成碳纳米管合成相关问答对数据集（不跑三阶段流水线）。
+
+    若该 PDF 旁存在同名结构化抽取结果（<stem>_extract.json，批量流水线产物），
+    会自动作为生成依据传入，使问答对包含"什么样的催化剂 → 什么样的手性/直径/密度"
+    映射（否则仅凭全文生成，无结构化字段兜底）。
 
     返回 qa_pairs 列表，可选保存到 output_dir。
     """
@@ -322,13 +438,19 @@ def generate_qa(req: QARequest):
     provider = _select_provider(req.provider)
     try:
         modal = provider.get("modal", "text")
+        ground_text = None
         if modal == "vision":
             images = render_page_images(pdf_path, max_pages=req.max_pages)
             paper_content = _build_paper_content(page_images=images)
         else:
             pages = extract_text(pdf_path, max_pages=req.max_pages)
             paper_content = _build_paper_content(pages_text=pages)
-        qa_pairs, raw = generate_qa_dataset(provider, paper_content, num_pairs=req.num_pairs)
+            ground_text = "\n".join(p.get("text") or "" for p in pages)
+        extracted_data, extracted_path = _load_sibling_extract(pdf_path)
+        qa_pairs, raw = generate_qa_dataset(provider, paper_content,
+                                            num_pairs=req.num_pairs,
+                                            extracted_data=extracted_data,
+                                            paper_text=ground_text)
     except HTTPException:
         raise
     except Exception as e:
@@ -340,10 +462,10 @@ def generate_qa(req: QARequest):
             os.makedirs(out_dir, exist_ok=True)
         name = os.path.splitext(os.path.basename(pdf_path))[0]
         qa_file = os.path.join(out_dir, f"{name}_qa.json")
-        with open(qa_file, "w", encoding="utf-8") as f:
-            json.dump(qa_pairs, f, ensure_ascii=False, indent=2)
+        write_json_atomic(qa_file, qa_pairs)
     return {"qa_pairs": qa_pairs, "qa_count": len(qa_pairs), "provider": provider["name"],
-            "pdf_path": pdf_path, "qa_file": qa_file, "raw": raw}
+            "pdf_path": pdf_path, "qa_file": qa_file, "raw": raw,
+            "structured_source": extracted_path}
 
 
 @app.post("/api/generate_qa_upload")
@@ -357,17 +479,20 @@ async def generate_qa_upload(
     provider_cfg = _select_provider(provider)
     suffix = Path(file.filename or "upload.pdf").suffix or ".pdf"
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+    tmp.close()
     try:
-        tmp.write(await file.read())
-        tmp.close()
+        await _save_upload_limited(file, tmp.name)
         modal = provider_cfg.get("modal", "text")
+        ground_text = None
         if modal == "vision":
             images = render_page_images(tmp.name, max_pages=max_pages)
             paper_content = _build_paper_content(page_images=images)
         else:
             pages = extract_text(tmp.name, max_pages=max_pages)
             paper_content = _build_paper_content(pages_text=pages)
-        qa_pairs, raw = generate_qa_dataset(provider_cfg, paper_content, num_pairs=num_pairs)
+            ground_text = "\n".join(p.get("text") or "" for p in pages)
+        qa_pairs, raw = generate_qa_dataset(provider_cfg, paper_content,
+                                            num_pairs=num_pairs, paper_text=ground_text)
         return {"qa_pairs": qa_pairs, "qa_count": len(qa_pairs),
                 "provider": provider_cfg["name"], "pdf_path": file.filename,
                 "qa_file": None, "raw": raw}
@@ -527,48 +652,32 @@ def rag_search(req: RagSearchRequest):
 
 
 def _select_provider(name: Optional[str]):
-    providers = {p["name"]: p for p in CONFIG.get("llm_providers", [])}
-    if not providers:
-        raise HTTPException(status_code=500, detail="No llm_providers configured in config.yaml")
-    key = name or CONFIG.get("default_provider")
-    if key not in providers:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unknown provider: {key}. Available: {list(providers)}",
-        )
-    return providers[key]
+    try:
+        return runtime_config.select_provider(CONFIG, name)
+    except KeyError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 def _stage_providers_map():
     """从 config.yaml 的 stage_providers 解析分层模型映射（性能优化，可回退）。"""
-    mapping = {}
-    sp = CONFIG.get("stage_providers") or {}
-    plist = {p["name"]: p for p in CONFIG.get("llm_providers", [])}
-    if isinstance(sp, dict):
-        for stage, name in sp.items():
-            if isinstance(name, str) and name and name in plist:
-                mapping[stage] = plist[name]
-    return mapping or None
+    return runtime_config.stage_providers_map(CONFIG)
 
 
 def _module_workers():
-    """模块并发数：config.yaml pipeline_module_workers（默认 1 = 串行，与旧行为一致）。"""
-    try:
-        return max(1, int(CONFIG.get("pipeline_module_workers", 1)))
-    except Exception:
-        return 1
+    """模块并发数：config.yaml pipeline_module_workers（默认 1 = 串行）。"""
+    return runtime_config.module_workers(CONFIG)
 
 
 def _pipeline_schedule():
     """调度模式：config.yaml pipeline_schedule（batch=三批并发 / module=模块并发）。"""
-    s = CONFIG.get("pipeline_schedule", "batch")
-    return s if s in ("batch", "module") else "batch"
+    return runtime_config.pipeline_schedule(CONFIG)
 
 
 def _ocr_config():
     """OCR 预处理配置：config.yaml 的 ocr 段（未启用返回 None）。"""
-    cfg = CONFIG.get("ocr")
-    return cfg if isinstance(cfg, dict) and cfg.get("enabled") else None
+    return runtime_config.ocr_config(CONFIG)
 
 
 if __name__ == "__main__":

@@ -125,7 +125,11 @@ uvicorn app:app --reload --host 127.0.0.1 --port 8002
 ┌─────────────────────────────────────────┐
 │  QA 数据集生成（可选）                     │
 │  基于结构化抽取结果 + 论文全文             │
-│  生成 5-12 条总结性问答对                 │
+│  生成 6-14 条总结性问答对                 │
+│  · 强制模式3：催化剂 → 手性/直径/密度映射   │
+│    （category: catalyst_to_chirality /   │
+│     catalyst_to_diameter/density）       │
+│  · 兜底：LLM 遗漏时由结构化字段确定性补齐    │
 │  输出: <title>_qa.json + .raw.txt        │
 └─────────────────────────────────────────┘
 ```
@@ -319,27 +323,12 @@ POST /api/rag/search
 
 ### 3.1 版本控制
 
-- 项目当前未初始化 Git 仓库（无 `.git` 目录）。
-- 建议初始化 Git 并添加 `.gitignore`：
+- 项目已初始化 Git 仓库，`.gitignore` 覆盖密钥/虚拟环境/打包产物/大体量语料。
+- 提交前自查（不要提交 `config.yaml`、`*.rar`、PDF 语料与抽取产物）：
 
-```
-# Python
-__pycache__/
-*.pyc
-*.pyo
-venv/
-.venv/
-
-# 配置文件（含 API 密钥）
-agent/config.yaml
-
-# IDE
-.idea/
-.vscode/
-
-# OS
-Thumbs.db
-Desktop.ini
+```bash
+git status --short
+python -m unittest discover -s tests -v   # 在 agent/ 目录下运行
 ```
 
 ### 3.2 提交前检查清单
@@ -357,7 +346,7 @@ Desktop.ini
 ### 4.1 本地部署（当前模式）
 
 ```powershell
-cd "d:\PycharmProjects\SWNT agent demo\agent"
+cd "d:\PycharmProjects\SWNT agent-107\agent"
 python app.py
 ```
 

@@ -8,12 +8,13 @@
 
 ### 1.1 版本控制
 
-**现状**：项目未初始化 Git 仓库。
+**现状**：项目已初始化 Git 仓库，`.gitignore` 已覆盖密钥、虚拟环境、打包产物与大体量语料；
+`config.yaml` 已被忽略（密钥不再入库），并提供脱敏模板 `config.example.yaml`。
+构建脚本新增密钥护栏（检测到真实 `api_key` 时拒绝打包，可用 `--allow-live-keys` 覆盖）。
 
 **建议**：
-- 初始化 Git 仓库，添加 `.gitignore`（排除 `__pycache__/`、`*.pyc`、`config.yaml`、`venv/`、IDE 配置等）
-- 将 `config.yaml` 中的 API 密钥改为环境变量读取，提供 `config.yaml.example` 模板
 - 建立分支策略（main / develop / feature-*）
+- 在 CI 中运行 `python -m unittest discover -s tests` 与密钥扫描
 
 ### 1.2 自动化测试
 
@@ -69,13 +70,14 @@
 
 ### 2.1 批量处理并行化
 
-**现状**：`/api/extract_batch` 串行处理每个 PDF，单篇需多次 LLM 调用（4 模块 × 3 阶段 = 12 次 + QA 1 次），处理 168 篇论文耗时极长。
+**现状**：单篇内的四个模块已支持并发（`pipeline_module_workers` + `batch` 三批调度）；
+跨论文并发已提供 `batch_paper_workers`（默认 1 = 逐篇，建议按网关限速调为 2-4）。
+批量处理已支持 manifest 指纹断点续传（Web 与桌面版一致）。
 
 **建议**：
-- 使用 `asyncio` + `aiohttp`（或 `httpx`）实现异步 LLM 调用
-- 同一篇 PDF 内的 4 个模块可并行执行三阶段流水线（模块间无依赖）
-- 批量处理时可限制并发数（如同时处理 3–5 篇 PDF），避免 API 速率限制
-- 进度推送改为异步队列
+- 使用 asyncio + httpx 替代线程池，降低线程开销
+- 基于 provider 的 `max_concurrency` 做全局限流（已支持，可按网关实测调整）
+- 进度推送改为异步队列（当前为线程队列 + NDJSON 流）
 
 ### 2.2 PDF 内容缓存
 
@@ -259,11 +261,11 @@
 
 | 优先级 | 改进项 | 理由 |
 |--------|--------|------|
-| P0（紧急） | API 密钥改为环境变量 | 安全风险，密钥明文存储 |
-| P0（紧急） | 初始化 Git + .gitignore | 基础工程化，版本管理 |
-| P1（高） | 批量处理并行化 | 168 篇论文串行处理耗时过长 |
-| P1（高） | 自动化测试框架 | 保证代码质量与重构安全 |
-| P1（高） | LLM 调用 token 优化 | 降低成本，resolve/review 不需传全文 |
+| P0（紧急） | ~~API 密钥改为环境变量~~（已完成：api_key_env + 构建护栏；建议轮换已出现在工作区的旧密钥） | 安全风险 |
+| P0（紧急） | ~~初始化 Git + .gitignore~~（已完成） | 基础工程化 |
+| P1（高） | ~~批量处理并行化~~（已完成：篇内并发 + 可选跨论文并发） | 168 篇论文串行处理耗时过长 |
+| P1（高） | ~~自动化测试框架~~（已完成：unittest 回归集） | 保证代码质量与重构安全 |
+| P1（高） | LLM 调用 token 优化（resolve 仍传全文，可改为只传 candidate 片段 + 关键页） | 降低成本 |
 | P2（中） | 多 Schema 支持 | 已有扩展 Schema 需求（other work example） |
 | P2（中） | 结果存入数据库 | 便于查询与统计分析 |
 | P2（中） | Docker 容器化 | 简化部署 |

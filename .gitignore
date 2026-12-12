@@ -69,9 +69,16 @@ agent/*.spec
 # ------------------------------------------------------------
 *.pdf
 *.PDF
+# 压缩包/大文件（防止整包语料误入库）
+*.rar
+*.RAR
+*.7z
+*.tar
+*.tar.gz
 # 既有语料目录（保留原有忽略行为）
 CNT Growth pdfs(all kind)/
 SWNT literature pdfs/
+SWNT literature pdfs SWNT agnet 107/
 107竞赛作品简介.pdf
 
 # ------------------------------------------------------------

@@ -61,3 +61,43 @@ def top_level_modules(schema):
             # 顶层模块可能没有显式 type/properties 包装，直接是含字段的容器
             modules[name] = {"type": "object", "properties": node}
     return modules
+
+
+def conforms(data, node):
+    """轻量结构校验：检查 data 是否符合 schema 节点的类型/形状。
+
+    宽容策略（用于审核 fixed_json 的准入校验）：
+      - None 一律放行（字段缺省/null 是合法的）；
+      - 只校验已知属性的类型，额外字段不报错；
+      - 无 type 的节点不做约束。
+    """
+    if node is None or not isinstance(node, dict) or data is None:
+        return True
+    t = node.get("type")
+    if t == "object":
+        if not isinstance(data, dict):
+            return False
+        props = node.get("properties")
+        if not isinstance(props, dict):
+            return True
+        return all(
+            key not in data or conforms(data[key], sub)
+            for key, sub in props.items()
+            if isinstance(sub, dict)
+        )
+    if t == "array":
+        if not isinstance(data, list):
+            return False
+        items = node.get("items")
+        if not isinstance(items, dict):
+            return True
+        return all(conforms(x, items) for x in data)
+    if t == "string":
+        return isinstance(data, str)
+    if t == "number":
+        return isinstance(data, (int, float)) and not isinstance(data, bool)
+    if t == "integer":
+        return isinstance(data, int) and not isinstance(data, bool)
+    if t == "boolean":
+        return isinstance(data, bool)
+    return True
